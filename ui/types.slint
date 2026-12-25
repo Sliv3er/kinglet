@@ -1,0 +1,42 @@
+export struct FolderRow {
+    label: string,
+    depth: int,
+    icon: int,
+    unread: int,
+    // The row of an account, above its folders.
+    header: bool,
+    note: string,
+    trouble: bool,
+    selectable: bool,
+    selected: bool,
+}
+
+export struct MailRow {
+    from: string,
+    subject: string,
+    date: string,
+    account: string,
+    unread: bool,
+    flagged: bool,
+    answered: bool,
+    attachment: bool,
+    selected: bool,
+    // The last row, which loads older messages.
+    older: bool,
+}
+
+export struct BlockRow {
+    // 0 text, 1 heading, 2 quote
+    kind: int,
+    text: styled-text,
+}
+
+export struct FileRow {
+    name: string,
+    size: string,
+}
+
+export struct Target {
+    label: string,
+    depth: int,
+}

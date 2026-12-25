@@ -1,0 +1,542 @@
+import { ListView, ScrollView, Palette } from "std-widgets.slint";
+import { Theme, Icons, Label, ToolButton, PlainButton, Ask } from "theme.slint";
+import { FolderRow, MailRow, BlockRow, FileRow, Target } from "types.slint";
+export { ComposeWindow } from "compose.slint";
+export { AccountWindow } from "account.slint";
+export { FiltersWindow } from "filters.slint";
+export { AboutWindow } from "about.slint";
+export { Theme, Palette }
+
+component Splitter inherits Rectangle {
+    callback dragged(length);
+    width: 1px;
+    background: area.has-hover || area.pressed ? Theme.accent : Theme.line;
+    area := TouchArea {
+        x: -3px;
+        width: 7px;
+        mouse-cursor: ew-resize;
+        moved => { if (self.pressed) { root.dragged(self.mouse-x - self.pressed-x); } }
+    }
+}
+
+component Folders inherits Rectangle {
+    in property <[FolderRow]> rows;
+    callback open(int);
+    callback settings(int);
+    callback remove(int);
+    background: Theme.pane;
+    ListView {
+        for f[i] in root.rows: Rectangle {
+            height: f.header ? 34px : 28px;
+            background: f.selected ? Theme.selected : area.has-hover && f.selectable ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: f.unread > 0 ? f.label + ", " + f.unread + " unread" : f.label;
+            accessible-item-selected: f.selected;
+            accessible-action-default => { root.open(i); }
+            area := TouchArea { clicked => { root.open(i); } }
+            HorizontalLayout {
+                padding-left: f.header ? 12px : 14px + f.depth * 14px;
+                padding-right: 12px;
+                padding-top: f.header ? 6px : 0px;
+                spacing: 8px;
+                if !f.header: VerticalLayout {
+                    alignment: center;
+                    Image { source: Icons.folders[f.icon]; width: 16px; height: 16px; opacity: f.selectable ? 1 : 0.5; }
+                }
+                Label {
+                    text: f.label;
+                    font-weight: f.header || f.unread > 0 ? 600 : 400;
+                    color: f.selectable || f.header ? Theme.text : Theme.soft;
+                    horizontal-stretch: 1;
+                }
+                if f.note != "": Label { text: f.note; font-size: 12px; color: f.trouble ? Theme.error : Theme.soft; min-width: self.preferred-width; }
+                if f.unread > 0: Label { text: f.unread; font-size: 12px; font-weight: 600; color: Theme.accent; min-width: self.preferred-width; }
+            }
+            if f.header: ContextMenuArea {
+                Menu {
+                    MenuItem { title: "Account settings…"; activated => { root.settings(i); } }
+                    MenuItem { title: "Remove account…"; activated => { root.remove(i); } }
+                }
+                TouchArea { clicked => { root.open(i); } }
+            }
+        }
+    }
+}
+
+component Mails inherits Rectangle {
+    in property <[MailRow]> rows;
+    in property <int> current;
+    in property <string> title;
+    in property <string> summary;
+    in property <string> empty;
+    in property <[Target]> targets;
+    in property <bool> show-account;
+    callback pick(int, bool, bool);
+    callback menu-for(int);
+    callback star(int);
+    callback step(int, bool);
+    callback act(string);
+    callback move-to(int);
+    callback older;
+    out property <length> row-height: 52px;
+    background: Theme.page;
+    public function take-focus() { keys.focus(); }
+
+    changed current => { root.reveal(); }
+    function reveal() {
+        if (current < 0) { return; }
+        let top = current * row-height;
+        if (top < -list.content-y) {
+            list.content-y = -top;
+        } else if (top + row-height > -list.content-y + list.visible-height) {
+            list.content-y = list.visible-height - top - row-height;
+        }
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow || (e.text == "f" && !e.modifiers.control)) { root.step(1, e.modifiers.shift); return accept; }
+            if (e.text == Key.UpArrow || (e.text == "b" && !e.modifiers.control)) { root.step(-1, e.modifiers.shift); return accept; }
+            if (e.text == Key.PageDown) { root.step(floor(list.visible-height / root.row-height), e.modifiers.shift); return accept; }
+            if (e.text == Key.PageUp) { root.step(-floor(list.visible-height / root.row-height), e.modifiers.shift); return accept; }
+            if (e.text == Key.Home) { root.step(-1000000, e.modifiers.shift); return accept; }
+            if (e.text == Key.End) { root.step(1000000, e.modifiers.shift); return accept; }
+            if (e.text == Key.Delete) { root.act("delete"); return accept; }
+            if (e.modifiers.control && e.text == "a") { root.act("select-all"); return accept; }
+            if (e.modifiers.control || e.modifiers.alt) { return reject; }
+            if (e.text == "a") { root.act("archive"); return accept; }
+            if (e.text == "m") { root.act("unread"); return accept; }
+            if (e.text == "s") { root.act("star"); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                height: 44px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                Label { text: root.title; font-size: 15px; font-weight: 600; horizontal-stretch: 1; }
+                Label { text: root.summary; font-size: 12px; color: Theme.soft; min-width: self.preferred-width; }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            Rectangle {
+                if root.rows.length == 0: Text {
+                    text: root.empty;
+                    color: Theme.soft;
+                    y: 40px;
+                    width: parent.width - 40px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                list := ListView {
+                    for m[i] in root.rows: Rectangle {
+                        height: root.row-height;
+                        width: list.visible-width;
+                        clip: true;
+                        background: m.selected ? Theme.selected : area.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: m.older ? "Load older messages" : (m.unread ? "Unread. " : "") + m.from + ". " + m.subject + ". " + m.date;
+                        accessible-item-selected: m.selected;
+                        accessible-action-default => { if (m.older) { root.older(); } else { root.pick(i, false, false); } }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.row-line; }
+                        ContextMenuArea {
+                            enabled: !m.older;
+                            Menu {
+                                MenuItem { title: "Reply"; icon: Icons.reply; activated => { root.act("reply"); } }
+                                MenuItem { title: "Reply all"; icon: Icons.replyall; activated => { root.act("reply-all"); } }
+                                MenuItem { title: "Forward"; icon: Icons.forward; activated => { root.act("forward"); } }
+                                MenuSeparator { }
+                                MenuItem { title: m.unread ? "Mark as read" : "Mark as unread"; activated => { root.act("unread"); } }
+                                MenuItem { title: m.flagged ? "Remove star" : "Add star"; activated => { root.act("star"); } }
+                                Menu {
+                                    title: "Move to";
+                                    for t[n] in root.targets: MenuItem { title: t.label; activated => { root.move-to(n); } }
+                                }
+                                MenuItem { title: "Filter messages like this…"; activated => { root.act("filter-message"); } }
+                                MenuSeparator { }
+                                MenuItem { title: "Archive"; activated => { root.act("archive"); } }
+                                MenuItem { title: "Delete"; activated => { root.act("delete"); } }
+                            }
+                            area := TouchArea {
+                                pointer-event(e) => {
+                                    if (e.kind != PointerEventKind.down) { return; }
+                                    keys.focus();
+                                    if (m.older) { if (e.button == PointerEventButton.left) { root.older(); } return; }
+                                    if (e.button == PointerEventButton.left) { root.pick(i, e.modifiers.control, e.modifiers.shift); }
+                                    if (e.button == PointerEventButton.right) { root.menu-for(i); }
+                                }
+                            }
+                        }
+                        if m.older: Label { text: "Load older messages"; color: Theme.accent; horizontal-alignment: center; width: 100%; height: 100%; }
+                        if !m.older: HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if m.answered: VerticalLayout { alignment: center; Image { source: Icons.reply; width: 13px; height: 13px; colorize: Theme.soft; } }
+                                    Label { text: m.from; font-weight: m.unread ? 700 : 400; horizontal-stretch: 1; min-width: 20px; }
+                                    if root.show-account: Label { text: m.account; font-size: 12px; color: Theme.soft; max-width: 120px; }
+                                }
+                                Label { text: m.subject; font-weight: m.unread ? 700 : 400; color: m.unread ? Theme.text : Theme.soft; min-width: 20px; }
+                            }
+                            VerticalLayout {
+                                Label { text: m.date; font-size: 12px; color: m.unread ? Theme.accent : Theme.soft; horizontal-alignment: right; min-width: self.preferred-width; }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 6px;
+                                    if m.attachment: VerticalLayout { alignment: center; Image { source: Icons.attach; width: 14px; height: 14px; colorize: Theme.soft; } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        star := TouchArea {
+                                            width: 16px;
+                                            height: 16px;
+                                            clicked => { root.star(i); }
+                                            Image { source: m.flagged ? Icons.starred : Icons.star; width: 16px; height: 16px; colorize: m.flagged ? transparent : Theme.soft; opacity: m.flagged || star.has-hover ? 1 : 0.45; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Reader inherits Rectangle {
+    in property <string> subject;
+    in property <string> from-name;
+    in property <string> from-email;
+    in property <string> to;
+    in property <string> cc;
+    in property <string> date;
+    in property <[BlockRow]> blocks;
+    in property <[FileRow]> files;
+    in property <bool> shown;
+    in property <bool> draft;
+    in property <string> placeholder;
+    callback link(string);
+    callback save-file(int);
+    callback save-all;
+    callback edit-draft;
+    callback copy-all;
+    background: Theme.page;
+    public function to-top() { view.content-y = 0; }
+    // Slint reaches the clipboard through text fields only.
+    clip := TextInput { visible: false; width: 0px; height: 0px; }
+    public function copy-text(t: string) { clip.text = t; clip.select-all(); clip.copy(); clip.text = ""; }
+
+    if !shown: Label { text: root.placeholder; color: Theme.soft; horizontal-alignment: center; width: 100%; height: 100%; }
+    VerticalLayout {
+        visible: root.shown;
+        VerticalLayout {
+            padding: 20px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 6px;
+            vertical-stretch: 0;
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: root.subject; font-size: 19px; font-weight: 600; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; }
+                if root.draft: VerticalLayout { alignment: start; PlainButton { text: "Edit draft"; primary: true; clicked => { root.edit-draft(); } } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: root.from-name; font-weight: 600; min-width: 40px; horizontal-stretch: 0; }
+                Label { text: root.from-email; color: Theme.soft; min-width: 40px; horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: root.to == "" ? "" : "To " + root.to; color: Theme.soft; font-size: 12px; wrap: word-wrap; max-height: 48px; overflow: elide; horizontal-stretch: 1; }
+                if root.width >= 460px: Text { text: root.date; color: Theme.soft; font-size: 12px; min-width: self.preferred-width; horizontal-stretch: 0; }
+            }
+            if root.width < 460px: Text { text: root.date; color: Theme.soft; font-size: 12px; }
+            if root.cc != "": Text { text: "Cc " + root.cc; color: Theme.soft; font-size: 12px; wrap: word-wrap; max-height: 48px; overflow: elide; }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        view := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, content.preferred-height);
+            ContextMenuArea {
+                Menu {
+                    MenuItem { title: "Copy the whole message"; activated => { root.copy-all(); } }
+                }
+                content := VerticalLayout {
+                    width: view.visible-width;
+                    alignment: start;
+                    padding: 20px;
+                    padding-top: 16px;
+                    spacing: 12px;
+                    for b in root.blocks: HorizontalLayout {
+                        if b.kind == 2: Rectangle { width: 3px; background: Theme.line; }
+                        if b.kind == 2: Rectangle { width: 10px; }
+                        text := StyledText {
+                            horizontal-stretch: 1;
+                            text: b.text;
+                            selectable: true;
+                            default-font-size: b.kind == 1 ? 17px : 14px;
+                            default-color: b.kind == 2 ? Theme.soft : Theme.text;
+                            link-color: Theme.accent;
+                            link-clicked(url) => { root.link(url); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.files.length > 0: Rectangle {
+            background: Theme.bar;
+            Rectangle { y: 0; height: 1px; background: Theme.line; }
+            VerticalLayout {
+                padding: 8px;
+                padding-left: 20px;
+                padding-right: 12px;
+                HorizontalLayout {
+                    Label { text: root.files.length == 1 ? "1 attachment" : root.files.length + " attachments"; font-weight: 600; horizontal-stretch: 1; }
+                    if root.files.length > 1: PlainButton { text: "Save all…"; clicked => { root.save-all(); } }
+                }
+                ScrollView {
+                    height: min(5, root.files.length) * 30px;
+                    content-width: self.visible-width;
+                    content-height: root.files.length * 30px;
+                    VerticalLayout {
+                        for f[i] in root.files: Rectangle {
+                            height: 30px;
+                            background: file-area.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Save " + f.name;
+                            accessible-action-default => { root.save-file(i); }
+                            file-area := TouchArea { mouse-cursor: pointer; clicked => { root.save-file(i); } }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                padding-right: 8px;
+                                VerticalLayout { alignment: center; Image { source: Icons.file; width: 16px; height: 16px; colorize: Theme.soft; } }
+                                Label { text: f.name; min-width: 40px; }
+                                Label { text: f.size; color: Theme.soft; font-size: 12px; min-width: self.preferred-width; horizontal-stretch: 1; }
+                                Label { text: "Save…"; color: Theme.accent; min-width: self.preferred-width; horizontal-stretch: 0; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <[FolderRow]> folders;
+    in property <[MailRow]> mails;
+    in property <int> current: -1;
+    in property <string> list-title;
+    in property <string> list-summary;
+    in property <string> list-empty;
+    in property <bool> show-account;
+    in property <[Target]> targets;
+    in property <string> window-title: "Kinglet";
+
+    in property <bool> has-account;
+    in property <bool> has-selection;
+    in property <bool> has-message;
+    in property <bool> selection-starred;
+    in property <bool> selection-unread;
+
+    in property <bool> message-shown;
+    in property <string> message-placeholder;
+    in property <string> subject;
+    in property <string> from-name;
+    in property <string> from-email;
+    in property <string> to;
+    in property <string> cc;
+    in property <string> date;
+    in property <bool> draft;
+    in property <[BlockRow]> blocks;
+    in property <[FileRow]> files;
+
+    in property <string> status;
+    in property <bool> status-error;
+
+    in property <string> ask-title;
+    in property <string> ask-text;
+    in property <[string]> ask-buttons;
+    callback answer(int);
+
+    callback act(string);
+    callback open-folder(int);
+    callback account-settings(int);
+    callback account-remove(int);
+    callback pick(int, bool, bool);
+    callback menu-for(int);
+    callback star(int);
+    callback step(int, bool);
+    callback move-to(int);
+    callback older;
+    callback link(string);
+    callback save-file(int);
+    callback save-all;
+    callback edit-draft;
+    callback copy-all;
+    public function copy-text(t: string) { reader.copy-text(t); }
+    public function reader-to-top() { reader.to-top(); }
+    public function focus-list() { list.take-focus(); }
+
+    property <length> folders-width: 210px;
+    property <length> list-width: 380px;
+
+    title: window-title;
+    icon: @image-url("../assets/kinglet.png");
+    preferred-width: 1240px;
+    preferred-height: 760px;
+    min-width: 760px;
+    min-height: 420px;
+    background: Theme.bar;
+    default-font-size: 13px;
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem { title: "New message"; shortcut: @keys(Control + N); enabled: root.has-account; activated => { root.act("write"); } }
+            MenuItem { title: "Get messages"; shortcut: @keys(F5); enabled: root.has-account; activated => { root.act("get"); } }
+            MenuSeparator { }
+            MenuItem { title: "Quit"; shortcut: @keys(Control + Q); activated => { root.act("quit"); } }
+        }
+        Menu {
+            title: "Message";
+            MenuItem { title: "Reply"; shortcut: @keys(Control + R); enabled: root.has-message; activated => { root.act("reply"); } }
+            MenuItem { title: "Reply all"; shortcut: @keys(Control + Shift + R); enabled: root.has-message; activated => { root.act("reply-all"); } }
+            MenuItem { title: "Forward"; shortcut: @keys(Control + L); enabled: root.has-message; activated => { root.act("forward"); } }
+            MenuSeparator { }
+            MenuItem { title: "Mark as read or unread"; enabled: root.has-selection; activated => { root.act("unread"); } }
+            MenuItem { title: "Add or remove star"; enabled: root.has-selection; activated => { root.act("star"); } }
+            Menu {
+                title: "Move to";
+                enabled: root.has-selection;
+                for t[n] in root.targets: MenuItem { title: t.label; activated => { root.move-to(n); } }
+            }
+            MenuSeparator { }
+            MenuItem { title: "Archive"; enabled: root.has-selection; activated => { root.act("archive"); } }
+            MenuItem { title: "Delete"; enabled: root.has-selection; activated => { root.act("delete"); } }
+        }
+        Menu {
+            title: "Filters";
+            MenuItem { title: "Filters…"; enabled: root.has-account; activated => { root.act("filters"); } }
+            MenuItem { title: "New filter from this message…"; enabled: root.has-message; activated => { root.act("filter-message"); } }
+            MenuItem { title: "Run filters on the inbox now"; enabled: root.has-account; activated => { root.act("run-filters"); } }
+        }
+        Menu {
+            title: "Accounts";
+            MenuItem { title: "Add an account…"; activated => { root.act("add-account"); } }
+            MenuItem { title: "Settings of the current account…"; enabled: root.has-account; activated => { root.account-settings(-1); } }
+            MenuItem { title: "Remove the current account…"; enabled: root.has-account; activated => { root.account-remove(-1); } }
+        }
+        Menu {
+            title: "Help";
+            MenuItem { title: "About Kinglet"; activated => { root.act("about"); } }
+        }
+    }
+
+    // Placed by hand: its content depends on the width of the window, never the reverse.
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        HorizontalLayout {
+            padding: 6px;
+            padding-left: 10px;
+            spacing: 2px;
+            ToolButton { icon: Icons.write; text: "New message"; primary: true; enabled: root.has-account; clicked => { root.act("write"); } }
+            Rectangle { width: 6px; }
+            ToolButton { icon: Icons.get; text: "Get messages"; enabled: root.has-account; clicked => { root.act("get"); } }
+            Rectangle { width: 14px; Rectangle { width: 1px; height: 20px; background: Theme.line; } }
+            ToolButton { icon: Icons.reply; text: "Reply"; enabled: root.has-message; clicked => { root.act("reply"); } }
+            ToolButton { icon: Icons.replyall; text: "Reply all"; enabled: root.has-message; clicked => { root.act("reply-all"); } }
+            ToolButton { icon: Icons.forward; text: "Forward"; enabled: root.has-message; clicked => { root.act("forward"); } }
+            Rectangle { width: 14px; Rectangle { width: 1px; height: 20px; background: Theme.line; } }
+            ToolButton { icon: Icons.archive; text: root.width > 1000px ? "Archive" : ""; hint: "Archive"; enabled: root.has-selection; clicked => { root.act("archive"); } }
+            ToolButton { icon: Icons.trash; text: root.width > 1000px ? "Delete" : ""; hint: "Delete"; enabled: root.has-selection; clicked => { root.act("delete"); } }
+            ToolButton {
+                icon: root.selection-starred ? Icons.starred : Icons.star;
+                coloured: root.selection-starred;
+                hint: root.selection-starred ? "Remove star" : "Add star";
+                enabled: root.has-selection;
+                clicked => { root.act("star"); }
+            }
+            ToolButton {
+                icon: Icons.unread;
+                hint: root.selection-unread ? "Mark as read" : "Mark as unread";
+                enabled: root.has-selection;
+                clicked => { root.act("unread"); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Folders {
+                width: root.folders-width;
+                rows: root.folders;
+                open(i) => { root.open-folder(i); }
+                settings(i) => { root.account-settings(i); }
+                remove(i) => { root.account-remove(i); }
+            }
+            Splitter { dragged(d) => { root.folders-width = clamp(root.folders-width + d, 130px, 400px); } }
+            list := Mails {
+                width: min(root.list-width, root.width - root.folders-width - 240px);
+                rows: root.mails;
+                current: root.current;
+                title: root.list-title;
+                summary: root.list-summary;
+                empty: root.list-empty;
+                targets: root.targets;
+                show-account: root.show-account;
+                pick(i, c, s) => { root.pick(i, c, s); }
+                menu-for(i) => { root.menu-for(i); }
+                star(i) => { root.star(i); }
+                step(d, s) => { root.step(d, s); }
+                act(a) => { root.act(a); }
+                move-to(n) => { root.move-to(n); }
+                older => { root.older(); }
+            }
+            Splitter { dragged(d) => { root.list-width = clamp(root.list-width + d, 240px, 800px); } }
+            reader := Reader {
+                // What the other panes leave, so a long line can never push it out of the window.
+                width: root.width - root.folders-width - list.width - 2px;
+                shown: root.message-shown;
+                placeholder: root.message-placeholder;
+                subject: root.subject;
+                from-name: root.from-name;
+                from-email: root.from-email;
+                to: root.to;
+                cc: root.cc;
+                date: root.date;
+                draft: root.draft;
+                blocks: root.blocks;
+                files: root.files;
+                link(u) => { root.link(u); }
+                save-file(i) => { root.save-file(i); }
+                save-all => { root.save-all(); }
+                edit-draft => { root.edit-draft(); }
+                copy-all => { root.copy-all(); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            height: 26px;
+            padding-left: 12px;
+            padding-right: 12px;
+            Label { text: root.status; font-size: 12px; color: root.status-error ? Theme.error : Theme.soft; }
+        }
+    }
+    if root.ask-buttons.length > 0: Ask {
+        title: root.ask-title;
+        text: root.ask-text;
+        buttons: root.ask-buttons;
+        answer(i) => { root.answer(i); list.take-focus(); }
+    }
+}

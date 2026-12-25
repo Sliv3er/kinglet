@@ -1,0 +1,118 @@
+import { LineEdit, ComboBox } from "std-widgets.slint";
+import { Theme, Label, PlainButton } from "theme.slint";
+
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> text <=> edit.text;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> enabled: true;
+    callback done <=> edit.accepted;
+    callback typed <=> edit.edited;
+    forward-focus: edit;
+    spacing: 10px;
+    Label { text: root.label; width: 90px; horizontal-alignment: right; }
+    edit := LineEdit {
+        font-size: 13px;
+        placeholder-text: root.placeholder;
+        input-type: root.secret ? InputType.password : InputType.text;
+        enabled: root.enabled;
+        accessible-label: root.label;
+    }
+}
+
+component ServerRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> host <=> host-edit.text;
+    in-out property <string> port <=> port-edit.text;
+    in-out property <int> security <=> box.current-index;
+    in property <bool> enabled: true;
+    spacing: 10px;
+    Label { text: root.label; width: 90px; horizontal-alignment: right; }
+    host-edit := LineEdit { font-size: 13px; enabled: root.enabled; horizontal-stretch: 1; accessible-label: root.label + " server"; }
+    port-edit := LineEdit { font-size: 13px; enabled: root.enabled; width: 70px; horizontal-stretch: 0; input-type: number; accessible-label: root.label + " port"; }
+    box := ComboBox { model: ["TLS", "STARTTLS", "None"]; width: 120px; enabled: root.enabled; }
+}
+
+export component AccountWindow inherits Window {
+    in-out property <string> name <=> name-row.text;
+    in-out property <string> email <=> email-row.text;
+    in-out property <string> password <=> password-row.text;
+    in-out property <string> user;
+    in-out property <string> imap-host;
+    in-out property <string> imap-port;
+    in-out property <int> imap-security;
+    in-out property <string> smtp-host;
+    in-out property <string> smtp-port;
+    in-out property <int> smtp-security;
+    in-out property <bool> servers-shown;
+    in property <bool> existing;
+    in property <bool> gmail;
+    in property <bool> busy;
+    in property <string> note;
+    in property <string> error;
+    callback proceed;
+    callback cancel;
+    callback open-app-passwords;
+    callback email-typed;
+    public function focus-first() { if (existing) { password-row.focus(); } else { name-row.focus(); } }
+
+    title: existing ? "Account settings" : "Add an account";
+    icon: @image-url("../assets/kinglet.png");
+    preferred-width: 540px;
+    min-width: 480px;
+    min-height: 380px;
+    preferred-height: 440px;
+    background: Theme.bar;
+    default-font-size: 13px;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 8px;
+        name-row := Row { label: "Your name"; placeholder: "Shown to the people you write to"; enabled: !root.busy; }
+        email-row := Row { label: "Address"; enabled: !root.busy && !root.existing; typed => { root.email-typed(); } done => { root.proceed(); } }
+        password-row := Row { label: "Password"; secret: true; placeholder: root.existing ? "Leave empty to keep the current one" : ""; enabled: !root.busy; done => { root.proceed(); } }
+        if root.gmail: HorizontalLayout {
+            padding-left: 100px;
+            vertical-stretch: 0;
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                Text {
+                    text: "Gmail asks for an app password: 16 letters you create in your Google account, once two-step verification is on.";
+                    color: Theme.soft;
+                    wrap: word-wrap;
+                }
+                link := TouchArea {
+                    mouse-cursor: pointer;
+                    height: 20px;
+                    accessible-role: button;
+                    accessible-label: "Create an app password";
+                    accessible-action-default => { root.open-app-passwords(); }
+                    clicked => { root.open-app-passwords(); }
+                    Text { x: 0; text: "Create an app password"; color: Theme.accent; }
+                }
+            }
+        }
+        if root.servers-shown: VerticalLayout {
+            padding-top: 10px;
+            spacing: 8px;
+            Row { label: "User name"; text <=> root.user; enabled: !root.busy; }
+            ServerRow { label: "Incoming"; host <=> root.imap-host; port <=> root.imap-port; security <=> root.imap-security; enabled: !root.busy; }
+            ServerRow { label: "Outgoing"; host <=> root.smtp-host; port <=> root.smtp-port; security <=> root.smtp-security; enabled: !root.busy; }
+        }
+        Rectangle { vertical-stretch: 1; }
+        if root.error != "": Text { text: root.error; color: Theme.error; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: root.note; color: Theme.soft; horizontal-stretch: 1; }
+            PlainButton { text: "Cancel"; clicked => { root.cancel(); } }
+            PlainButton {
+                text: root.existing ? "Save" : root.servers-shown ? "Add account" : "Continue";
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.proceed(); }
+            }
+        }
+    }
+}

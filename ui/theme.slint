@@ -1,0 +1,158 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> pane: dark ? #1f2125 : #eef0f3;
+    out property <color> bar: dark ? #26282d : #f7f8f9;
+    out property <color> page: dark ? #18191c : #ffffff;
+    out property <color> line: dark ? #35383e : #d5d9df;
+    out property <color> row-line: dark ? #232529 : #eceef1;
+    out property <color> text: dark ? #eceef1 : #17191c;
+    out property <color> soft: dark ? #a5abb5 : #5a626d;
+    out property <color> accent: dark ? #5aa9f8 : #1373d9;
+    out property <color> selected: dark ? #234468 : #cfe4fb;
+    out property <color> hover: dark ? #ffffff10 : #0000000d;
+    out property <color> error: dark ? #ff9a8d : #b3261e;
+    out property <color> error-back: dark ? #43211e : #fdecea;
+}
+
+export global Icons {
+    out property <image> write: @image-url("../assets/icons/write.svg");
+    out property <image> get: @image-url("../assets/icons/get.svg");
+    out property <image> reply: @image-url("../assets/icons/reply.svg");
+    out property <image> replyall: @image-url("../assets/icons/replyall.svg");
+    out property <image> forward: @image-url("../assets/icons/forward.svg");
+    out property <image> archive: @image-url("../assets/icons/archive.svg");
+    out property <image> trash: @image-url("../assets/icons/trash.svg");
+    out property <image> star: @image-url("../assets/icons/star.svg");
+    out property <image> starred: @image-url("../assets/icons/starred.svg");
+    out property <image> unread: @image-url("../assets/icons/unread.svg");
+    out property <image> attach: @image-url("../assets/icons/attach.svg");
+    out property <image> send: @image-url("../assets/icons/send.svg");
+    out property <image> save: @image-url("../assets/icons/save.svg");
+    out property <image> file: @image-url("../assets/icons/file.svg");
+    out property <image> close: @image-url("../assets/icons/close.svg");
+    // In the order of Kind in model.rs, then the row that joins all inboxes.
+    out property <[image]> folders: [
+        @image-url("../assets/icons/f-inbox.svg"),
+        @image-url("../assets/icons/f-drafts.svg"),
+        @image-url("../assets/icons/f-sent.svg"),
+        @image-url("../assets/icons/f-archive.svg"),
+        @image-url("../assets/icons/f-junk.svg"),
+        @image-url("../assets/icons/f-trash.svg"),
+        @image-url("../assets/icons/f-archive.svg"),
+        @image-url("../assets/icons/f-folder.svg"),
+        @image-url("../assets/icons/f-all-inboxes.svg"),
+    ];
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component ToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> hint: text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> coloured;
+    callback clicked;
+    height: 32px;
+    border-radius: 4px;
+    background: primary ? (area.has-hover && enabled ? Theme.accent.darker(12%) : Theme.accent) : area.has-hover && enabled ? Theme.hover : transparent;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: hint;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: root.text == "" ? 8px : 10px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 18px;
+                height: 18px;
+                colorize: root.coloured ? transparent : root.primary ? (Theme.dark ? #10151c : white) : Theme.text;
+            }
+        }
+        if root.text != "": Label {
+            text: root.text;
+            color: root.primary ? (Theme.dark ? #10151c : white) : Theme.text;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PlainButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 30px;
+    border-radius: 4px;
+    border-width: primary ? 0px : 1px;
+    border-color: Theme.line;
+    opacity: enabled ? 1 : 0.4;
+    background: primary ? (area.has-hover ? Theme.accent.darker(12%) : Theme.accent) : area.has-hover ? Theme.hover : Theme.page;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Label { text: root.text; color: root.primary ? (Theme.dark ? #10151c : white) : Theme.text; overflow: clip; }
+    }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+// A question over the window. The buttons come from the program, the first is the safe one.
+export component Ask inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <[string]> buttons;
+    callback answer(int);
+    background: #00000066;
+    TouchArea { }
+    scope := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.answer(-1); }
+            return accept;
+        }
+    }
+    Rectangle {
+        width: min(440px, parent.width - 40px);
+        height: box.preferred-height;
+        background: Theme.bar;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line;
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            Text { text: root.title; font-size: 16px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+            Text { text: root.text; font-size: 13px; color: Theme.text; wrap: word-wrap; }
+            HorizontalLayout {
+                padding-top: 8px;
+                spacing: 8px;
+                alignment: end;
+                for b[i] in root.buttons: PlainButton {
+                    text: b;
+                    primary: i == root.buttons.length - 1;
+                    clicked => { root.answer(i); }
+                }
+            }
+        }
+    }
+}

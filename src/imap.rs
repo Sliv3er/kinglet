@@ -1,0 +1,1106 @@
+//! The mail engine. Each account has two connections, as in Thunderbird: one works through
+//! commands in order, the other stays in IDLE on the inbox and reports changes at once.
+
+use crate::filters::{Filter, Shared, To};
+use crate::model::*;
+use crate::{config, mime, smtp, utf7};
+use anyhow::{Context, Result, anyhow, bail};
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::types::{Flag as ImapFlag, Mailbox, NameAttribute};
+use async_imap::{Client, Session};
+use futures::TryStreamExt;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::{ClientConfig, crypto::CryptoProvider, pki_types::ServerName};
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> Stream for T {}
+type Conn = Session<Box<dyn Stream>>;
+
+/// Messages fetched at a time.
+pub const PAGE: u32 = 100;
+const SHORT: Duration = Duration::from_secs(20);
+const NORMAL: Duration = Duration::from_secs(60);
+const LONG: Duration = Duration::from_secs(300);
+
+pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// The server said no to the name or password.
+#[derive(Debug)]
+struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
+async fn within<T, E: Into<anyhow::Error>>(limit: Duration, f: impl Future<Output = Result<T, E>>) -> Result<T> {
+    match timeout(limit, f).await {
+        Ok(r) => r.map_err(Into::into),
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server stopped answering").into()),
+    }
+}
+
+/// True when the connection can still be used after this error: the server only said no.
+fn harmless(e: &anyhow::Error) -> bool {
+    use async_imap::error::Error::*;
+    match e.downcast_ref::<async_imap::error::Error>() {
+        Some(e) => matches!(e, No(_) | Bad(_) | Validate(_) | Append),
+        None => !e.is::<std::io::Error>(),
+    }
+}
+
+/// The one cryptography library of the program. It is marked as deprecated only because it
+/// lacks key exchanges against quantum computers, which mail servers hardly offer yet.
+#[allow(deprecated)]
+pub fn crypto() -> CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
+
+pub async fn connect(account: &Account, password: &str) -> Result<(Conn, Caps)> {
+    let server = &account.imap;
+    server.check()?;
+    let host = server.host.as_str();
+    let unreachable = || format!("Cannot reach {host}");
+    let tcp = within(SHORT, TcpStream::connect((host, server.port))).await.with_context(unreachable)?;
+    tcp.set_nodelay(true).ok();
+    let tls = async |tcp: Box<dyn Stream>| -> Result<Box<dyn Stream>> {
+        use rustls_platform_verifier::BuilderVerifierExt;
+        let config = ClientConfig::builder_with_provider(Arc::new(crypto()))
+            .with_safe_default_protocol_versions()?
+            .with_platform_verifier()?
+            .with_no_client_auth();
+        let name = ServerName::try_from(host.to_string()).with_context(unreachable)?;
+        let stream = within(SHORT, TlsConnector::from(Arc::new(config)).connect(name, tcp)).await;
+        let stream: Box<dyn Stream> = Box::new(stream.with_context(|| format!("No secure connection to {host}"))?);
+        Ok(stream)
+    };
+    let greeting = async |client: &mut Client<Box<dyn Stream>>| -> Result<()> {
+        within(SHORT, client.read_response()).await.with_context(unreachable)?.with_context(unreachable)?;
+        Ok(())
+    };
+    let client = match server.security {
+        Security::Tls => {
+            let mut c = Client::new(tls(Box::new(tcp)).await?);
+            greeting(&mut c).await?;
+            c
+        }
+        Security::StartTls => {
+            let mut c = Client::new(Box::new(tcp) as Box<dyn Stream>);
+            greeting(&mut c).await?;
+            within(SHORT, c.run_command_and_check_ok("STARTTLS", None)).await?;
+            Client::new(tls(c.into_inner()).await?)
+        }
+        Security::None => {
+            let mut c = Client::new(Box::new(tcp) as Box<dyn Stream>);
+            greeting(&mut c).await?;
+            c
+        }
+    };
+    // Google shows app passwords in groups of four, the spaces are not part of them.
+    let password = if account.is_gmail() { password.replace(char::is_whitespace, "") } else { password.into() };
+    match timeout(SHORT, client.login(&account.user, &password)).await {
+        Ok(Ok(mut session)) => {
+            let caps = Caps::read(&mut session).await?;
+            return Ok((session, caps));
+        }
+        Ok(Err((e, client))) => {
+            if let async_imap::error::Error::No(text) = &e
+                && !text.contains("UNAVAILABLE")
+            {
+                return Err(Refused(refusal(account, text)).into());
+            }
+            drop(client);
+            return Err(anyhow::Error::from(e).context(format!("{host} did not accept the sign-in")));
+        }
+        Err(_) => bail!("{host} stopped answering during the sign-in"),
+    }
+}
+
+fn refusal(account: &Account, text: &str) -> String {
+    if account.is_gmail() {
+        return "Gmail refused the password. It needs an app password, not your Google password".into();
+    }
+    // `code: None, info: Some("...")` is how the crate spells the answer of the server.
+    let said = text.split("info: Some(\"").nth(1).and_then(|t| t.split("\")").next()).unwrap_or(text);
+    let said = said.trim();
+    // Without the code for programs in front: `[AUTHENTICATIONFAILED] Invalid credentials`.
+    let said = said.strip_prefix('[').and_then(|s| s.split_once(']')).map_or(said, |(_, rest)| rest.trim());
+    let said = said.trim_end_matches('.');
+    if said.is_empty() {
+        return format!("{} refused the name or password", account.imap.host);
+    }
+    format!("{} refused the name or password: {said}", account.imap.host)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Caps {
+    idle: bool,
+    moves: bool,
+    uidplus: bool,
+}
+
+impl Caps {
+    async fn read(session: &mut Conn) -> Result<Caps> {
+        let c = within(SHORT, session.capabilities()).await?;
+        Ok(Caps { idle: c.has_str("IDLE"), moves: c.has_str("MOVE"), uidplus: c.has_str("UIDPLUS") })
+    }
+}
+
+enum Job {
+    Cmd(Cmd),
+    /// The SMTP server took the message, what follows is filing.
+    Sent { ticket: u32, raw: Vec<u8>, mail: Box<Outgoing> },
+}
+
+/// A running account. Dropping it closes both connections.
+pub struct Engine {
+    tx: mpsc::UnboundedSender<Job>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Engine {
+    pub fn start(rt: &tokio::runtime::Handle, account: Account, password: String, filters: Shared, emit: Emit) -> Engine {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = Worker {
+            mark: config::mark(&account.id),
+            filters,
+            account: account.clone(),
+            password: password.clone(),
+            emit,
+            tx: tx.clone(),
+            session: None,
+            caps: Caps::default(),
+            used: Instant::now(),
+            refused: None,
+            selected: None,
+            folders: Vec::new(),
+            open: HashMap::new(),
+            current: None,
+        };
+        let idle = watch_inbox(account, password, tx.clone());
+        let tasks = vec![rt.spawn(worker.run(rx)).abort_handle(), rt.spawn(idle).abort_handle()];
+        let engine = Engine { tx, tasks };
+        engine.send(Cmd::Start);
+        engine
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(Job::Cmd(cmd));
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(|t| t.abort());
+    }
+}
+
+/// Holds the second connection. Ends only when the password is refused.
+async fn watch_inbox(account: Account, password: String, tx: mpsc::UnboundedSender<Job>) {
+    let (mut wait, mut first) = (5, true);
+    loop {
+        let connected = Instant::now();
+        let e = match watch_once(&account, &password, &tx, first).await {
+            Ok(never) => match never {},
+            Err(e) => e,
+        };
+        first = false;
+        if e.is::<Refused>() {
+            return;
+        }
+        // A connection that held for a while was fine, so the first retry comes quickly.
+        if connected.elapsed() > Duration::from_secs(120) {
+            wait = 5;
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(300);
+    }
+}
+
+async fn watch_once(
+    account: &Account,
+    password: &str,
+    tx: &mpsc::UnboundedSender<Job>,
+    first: bool,
+) -> Result<std::convert::Infallible> {
+    let (mut session, caps) = connect(account, password).await?;
+    within(SHORT, session.select("INBOX")).await?;
+    let send = |c| tx.send(Job::Cmd(c)).map_err(|_| anyhow!("closed"));
+    if !first {
+        send(Cmd::Start)?;
+    }
+    send(Cmd::Refresh("INBOX".into()))?;
+    loop {
+        if !caps.idle {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            within(SHORT, session.noop()).await?;
+            send(Cmd::Refresh("INBOX".into()))?;
+            continue;
+        }
+        let mut idle = session.idle();
+        within(SHORT, idle.init()).await?;
+        // Restarted often, because a computer that slept keeps a connection that is long dead.
+        let answer = idle.wait_with_timeout(LONG).0.await?;
+        if matches!(answer, IdleResponse::ManualInterrupt) {
+            bail!("connection closed");
+        }
+        session = within(SHORT, idle.done()).await?;
+        if matches!(answer, IdleResponse::NewData(_)) {
+            send(Cmd::Refresh("INBOX".into()))?;
+        }
+    }
+}
+
+/// What is known of a folder that was opened.
+#[derive(Default)]
+struct Open {
+    validity: Option<u32>,
+    mails: BTreeMap<u32, Envelope>,
+    more: bool,
+}
+
+struct Worker {
+    account: Account,
+    password: String,
+    emit: Emit,
+    tx: mpsc::UnboundedSender<Job>,
+    session: Option<Conn>,
+    caps: Caps,
+    used: Instant,
+    refused: Option<String>,
+    selected: Option<String>,
+    folders: Vec<Folder>,
+    open: HashMap<String, Open>,
+    /// The folder the window shows, kept up to date.
+    current: Option<String>,
+    filters: Shared,
+    /// The validity of the inbox and the last message the filters have seen.
+    mark: Option<(u32, u32)>,
+}
+
+impl Worker {
+    fn emit(&self, e: Event) {
+        (self.emit)(e)
+    }
+
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Job>) {
+        let mut queue = VecDeque::new();
+        let mut tick = tokio::time::interval(LONG);
+        tick.reset();
+        loop {
+            if queue.is_empty() {
+                tokio::select! {
+                    job = rx.recv() => match job {
+                        Some(j) => queue.push_back(j),
+                        None => return,
+                    },
+                    _ = tick.tick() => {
+                        queue.push_back(Job::Cmd(Cmd::Counts));
+                        if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
+                            queue.push_back(Job::Cmd(Cmd::Refresh(p)));
+                        }
+                    }
+                }
+            }
+            while let Ok(j) = rx.try_recv() {
+                queue.push_back(j);
+            }
+            let Some(job) = queue.pop_front() else { continue };
+            // Going through the list quickly asks for many messages, only the last one matters.
+            let overtaken = match &job {
+                Job::Cmd(Cmd::Read(..)) => queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Read(..)))),
+                Job::Cmd(Cmd::Refresh(p)) => {
+                    queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Refresh(q)) if p == q))
+                }
+                _ => false,
+            };
+            if !overtaken {
+                self.job(job).await;
+            }
+        }
+    }
+
+    async fn job(&mut self, job: Job) {
+        let cmd = match job {
+            Job::Sent { ticket, raw, mail } => return self.file_sent(ticket, raw, *mail).await,
+            Job::Cmd(Cmd::Send { ticket, mail }) => return self.dispatch(ticket, mail),
+            Job::Cmd(Cmd::SaveDraft { ticket, mail }) => {
+                let result = self.save_draft(&mail).await;
+                self.emit(match result {
+                    Ok(note) => Event::Done { ticket, note },
+                    Err(e) => Event::Undone { ticket, error: format!("{e:#}") },
+                });
+                return;
+            }
+            Job::Cmd(c) => c,
+        };
+        let result = self.retry(&cmd).await;
+        let Err(e) = result else { return };
+        let background = matches!(cmd, Cmd::Start | Cmd::Counts);
+        if !background && self.refused.is_none() {
+            self.emit(Event::Failed(format!("{e:#}")));
+        }
+        // The list showed the change before the server confirmed it: show the truth again.
+        if let Cmd::SetFlag { path, .. } | Cmd::Move { path, .. } | Cmd::Delete { path, .. } | Cmd::Archive { path, .. } = &cmd {
+            self.publish(path);
+        }
+    }
+
+    /// Runs a command, once more on a new connection when the old one was dead.
+    async fn retry(&mut self, cmd: &Cmd) -> Result<()> {
+        let had = self.session.is_some();
+        match self.command(cmd).await {
+            Err(e) if !harmless(&e) => {
+                self.session = None;
+                self.selected = None;
+                if had && self.command(cmd).await.is_ok() {
+                    return Ok(());
+                }
+                if self.session.is_none() {
+                    return Err(e);
+                }
+                self.emit(Event::State(State::Offline(format!("{e:#}"))));
+                self.session = None;
+                self.selected = None;
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    async fn session(&mut self) -> Result<&mut Conn> {
+        if let Some(text) = &self.refused {
+            return Err(Refused(text.clone()).into());
+        }
+        if self.used.elapsed() > NORMAL
+            && let Some(s) = &mut self.session
+            && within(Duration::from_secs(8), s.noop()).await.is_err()
+        {
+            self.session = None;
+        }
+        if self.session.is_none() {
+            self.selected = None;
+            self.emit(Event::State(State::Connecting));
+            match connect(&self.account, &self.password).await {
+                Ok((s, caps)) => {
+                    (self.session, self.caps) = (Some(s), caps);
+                    self.emit(Event::State(State::Online));
+                }
+                Err(e) => {
+                    let text = format!("{e:#}");
+                    if e.is::<Refused>() {
+                        self.refused = Some(text.clone());
+                        self.emit(Event::State(State::Refused(text)));
+                    } else {
+                        self.emit(Event::State(State::Offline(text)));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.used = Instant::now();
+        Ok(self.session.as_mut().unwrap())
+    }
+
+    async fn select(&mut self, path: &str) -> Result<&mut Conn> {
+        self.session().await?;
+        if self.selected.as_deref() != Some(path) {
+            self.selected = None;
+            within(NORMAL, self.session().await?.select(path)).await?;
+            self.selected = Some(path.into());
+        }
+        Ok(self.session.as_mut().unwrap())
+    }
+
+    async fn command(&mut self, cmd: &Cmd) -> Result<()> {
+        match cmd {
+            Cmd::Start => {
+                self.list_folders().await?;
+                self.counts().await
+            }
+            Cmd::Counts => self.counts().await,
+            Cmd::Refresh(path) => self.refresh(path).await,
+            Cmd::Older(path) => self.older(path).await,
+            Cmd::Read(path, uid) => self.read(path, *uid).await,
+            Cmd::SetFlag { path, uids, flag, on } => self.set_flag(path, uids, *flag, *on).await,
+            Cmd::Move { path, uids, to } => self.move_to(path, uids, to).await,
+            Cmd::Delete { path, uids } => match self.special(Kind::Trash).await? {
+                Some(trash) if trash != *path => self.move_to(path, uids, &trash).await,
+                Some(_) => self.erase(path, uids).await,
+                None => bail!("This account has no Trash folder, nothing was deleted"),
+            },
+            Cmd::Archive { path, uids } => {
+                let to = self.archive().await?;
+                self.move_to(path, uids, &to).await
+            }
+            Cmd::RunFilters => self.run_filters().await,
+            Cmd::Send { .. } | Cmd::SaveDraft { .. } => unreachable!("handled by job"),
+        }
+    }
+
+    /// The Archive folder, made when there is none. Gmail archives by leaving a message in All Mail.
+    async fn archive(&mut self) -> Result<String> {
+        for kind in [Kind::Archive, Kind::All] {
+            if let Some(p) = self.special(kind).await? {
+                return Ok(p);
+            }
+        }
+        within(NORMAL, self.session().await?.create("Archive")).await?;
+        self.list_folders().await?;
+        Ok("Archive".into())
+    }
+
+    async fn special(&mut self, kind: Kind) -> Result<Option<String>> {
+        if self.folders.is_empty() {
+            self.list_folders().await?;
+        }
+        Ok(self.folders.iter().find(|f| f.kind == kind && f.selectable).map(|f| f.path.clone()))
+    }
+
+    async fn list_folders(&mut self) -> Result<()> {
+        let s = self.session().await?;
+        let names: Vec<_> =
+            within(NORMAL, async { s.list(Some(""), Some("\"*\"")).await?.try_collect::<Vec<_>>().await }).await?;
+        let raw = names
+            .iter()
+            .map(|n| Raw {
+                path: n.name().to_string(),
+                delimiter: n.delimiter().unwrap_or("/").to_string(),
+                selectable: !n.attributes().contains(&NameAttribute::NoSelect)
+                    && !n.attributes().iter().any(|a| matches!(a, NameAttribute::Extension(x) if x.eq_ignore_ascii_case("\\NonExistent"))),
+                kind: n.attributes().iter().find_map(|a| match a {
+                    NameAttribute::Drafts => Some(Kind::Drafts),
+                    NameAttribute::Sent => Some(Kind::Sent),
+                    NameAttribute::Archive => Some(Kind::Archive),
+                    NameAttribute::Junk => Some(Kind::Junk),
+                    NameAttribute::Trash => Some(Kind::Trash),
+                    NameAttribute::All => Some(Kind::All),
+                    _ => None,
+                }),
+            })
+            .collect();
+        let old: HashMap<_, _> = self.folders.iter().map(|f| (f.path.clone(), f.unread)).collect();
+        self.folders = arrange(raw);
+        for f in &mut self.folders {
+            f.unread = old.get(&f.path).copied().unwrap_or(0);
+        }
+        self.emit(Event::Folders(self.folders.clone()));
+        Ok(())
+    }
+
+    async fn counts(&mut self) -> Result<()> {
+        // Unread mail in Trash, Junk or All Mail is not news.
+        let paths: Vec<_> = self
+            .folders
+            .iter()
+            .filter(|f| f.selectable && matches!(f.kind, Kind::Inbox | Kind::Plain | Kind::Archive))
+            .map(|f| f.path.clone())
+            .collect();
+        for path in paths {
+            if self.selected.as_ref() == Some(&path) {
+                self.count_selected(&path).await?;
+                continue;
+            }
+            let s = self.session().await?;
+            match within(NORMAL, s.status(&path, "(UNSEEN)")).await {
+                Ok(m) => self.set_unread(&path, m.unseen.unwrap_or(0)),
+                Err(e) if harmless(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn count_selected(&mut self, path: &str) -> Result<()> {
+        let s = self.select(path).await?;
+        let unread = within(NORMAL, s.uid_search("UNSEEN UNDELETED")).await?.len() as u32;
+        self.set_unread(path, unread);
+        Ok(())
+    }
+
+    fn set_unread(&mut self, path: &str, unread: u32) {
+        if let Some(f) = self.folders.iter_mut().find(|f| f.path == path)
+            && f.unread != unread
+        {
+            f.unread = unread;
+            self.emit(Event::Unread { path: path.into(), unread });
+        }
+    }
+
+    fn publish(&self, path: &str) {
+        let Some(o) = self.open.get(path) else { return };
+        let mut mails: Vec<_> = o.mails.values().cloned().collect();
+        mails.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+        self.emit(Event::List { path: path.into(), mails: Arc::new(mails), more: o.more });
+    }
+
+    async fn fetch(&mut self, set: String, by_uid: bool) -> Result<Vec<Envelope>> {
+        const WHAT: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE CONTENT-TYPE)])";
+        let s = self.session().await?;
+        let found = within(LONG, async {
+            if by_uid {
+                s.uid_fetch(&set, WHAT).await?.try_collect::<Vec<_>>().await
+            } else {
+                s.fetch(&set, WHAT).await?.try_collect::<Vec<_>>().await
+            }
+        })
+        .await?;
+        Ok(found
+            .iter()
+            .filter(|f| !f.flags().any(|f| f == ImapFlag::Deleted))
+            .filter_map(|f| {
+                let mut e = mime::envelope(f.header()?, f.uid?);
+                if let Some(d) = f.internal_date() {
+                    e.date = d.timestamp();
+                }
+                apply_flags(&mut e, f.flags());
+                Some(e)
+            })
+            .collect())
+    }
+
+    async fn refresh(&mut self, path: &str) -> Result<()> {
+        if path != "INBOX" || self.current.is_none() {
+            self.current = Some(path.into());
+        }
+        let mut arrived: BTreeMap<u32, Envelope> = BTreeMap::new();
+        for _ in 0..3 {
+            let mut mailbox = self.reselect(path).await?;
+            // Filtered mail leaves before the list is made, so it never shows up in the inbox.
+            if path == "INBOX" && self.sort_new(&mailbox).await? {
+                mailbox = self.reselect(path).await?;
+            }
+            // An incomplete update is thrown away, the next one starts from nothing.
+            let mut open = self.open.remove(path).unwrap_or_default();
+            let known = open.validity.is_some() && open.validity == mailbox.uid_validity;
+            let new = self.update(&mut open, known, mailbox.exists).await?;
+            open.validity = mailbox.uid_validity.or(Some(0));
+            arrived.extend(new.into_iter().map(|e| (e.uid, e)));
+            let newest = open.mails.keys().next_back().copied().unwrap_or(0);
+            self.open.insert(path.into(), open);
+            // A message can come in between the two steps. It has to pass the filters first.
+            if path != "INBOX" || self.mark.is_none_or(|(_, done)| newest <= done) {
+                break;
+            }
+        }
+        self.publish(path);
+        let here = &self.open[path].mails;
+        let arrived: Vec<_> = arrived.into_values().filter(|e| here.contains_key(&e.uid)).collect();
+        if path == "INBOX" && !arrived.is_empty() {
+            self.emit(Event::Arrived(arrived));
+        }
+        self.count_selected(path).await
+    }
+
+    /// Selecting again is what makes the server report the present state.
+    async fn reselect(&mut self, path: &str) -> Result<Mailbox> {
+        self.selected = None;
+        let mailbox = within(NORMAL, self.session().await?.select(path)).await?;
+        self.selected = Some(path.into());
+        Ok(mailbox)
+    }
+
+    /// Runs the filters over inbox mail they have not seen yet. True when messages were touched.
+    async fn sort_new(&mut self, mailbox: &Mailbox) -> Result<bool> {
+        let validity = mailbox.uid_validity.unwrap_or(0);
+        let last = match mailbox.uid_next {
+            Some(next) => next.saturating_sub(1),
+            None => {
+                let s = self.session().await?;
+                within(NORMAL, s.uid_search("UID *")).await?.into_iter().max().unwrap_or(0)
+            }
+        };
+        let mut to = Vec::new();
+        let mut done = last;
+        match self.mark {
+            Some((v, seen)) if v == validity => {
+                if last <= seen {
+                    return Ok(false);
+                }
+                if !self.rules().is_empty() {
+                    let s = self.session().await?;
+                    let found = within(NORMAL, s.uid_search(format!("UID {}:* UNDELETED", seen + 1))).await?;
+                    let new: Vec<u32> = found.into_iter().filter(|u| *u > seen).collect();
+                    done = new.iter().copied().fold(last, u32::max);
+                    to = self.sort(new).await?;
+                }
+            }
+            // The first time here: what is already in the inbox stays there.
+            _ => {}
+        }
+        self.mark = Some((validity, done));
+        if let Err(e) = config::set_mark(&self.account.id, (validity, done)) {
+            self.emit(Event::Failed(format!("The place reached by the filters could not be saved: {e:#}")));
+        }
+        if to.is_empty() {
+            return Ok(false);
+        }
+        self.sorted(to, false).await?;
+        Ok(true)
+    }
+
+    async fn run_filters(&mut self) -> Result<()> {
+        let s = self.select("INBOX").await?;
+        let all = within(NORMAL, s.uid_search("UNDELETED")).await?.into_iter().collect();
+        let to = self.sort(all).await?;
+        self.sorted(to, true).await?;
+        self.refresh("INBOX").await
+    }
+
+    /// Reports what the filters did and brings the other folders up to date.
+    async fn sorted(&mut self, to: Vec<(String, usize)>, asked: bool) -> Result<()> {
+        let touched = !to.is_empty();
+        self.emit(Event::Sorted { to, asked });
+        if touched {
+            self.counts().await?;
+            if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
+                let _ = self.tx.send(Job::Cmd(Cmd::Refresh(p)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The active filters of this account, in their order.
+    fn rules(&self) -> Vec<Filter> {
+        let all = self.filters.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().filter(|f| f.serves(&self.account.id)).cloned().collect()
+    }
+
+    /// Gives each of these inbox messages to the first filter that fits. The answer says how
+    /// many went where.
+    async fn sort(&mut self, mut uids: Vec<u32>) -> Result<Vec<(String, usize)>> {
+        let rules = self.rules();
+        let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        uids.sort_unstable();
+        if rules.is_empty() {
+            uids.clear();
+        }
+        self.select("INBOX").await?;
+        for part in uids.chunks(500) {
+            for m in self.fetch(join(part), true).await? {
+                if let Some(n) = rules.iter().position(|f| f.fits(&m)) {
+                    groups.entry(n).or_default().push(m.uid);
+                }
+            }
+        }
+        let mut to: Vec<(String, usize)> = Vec::new();
+        for (n, uids) in groups {
+            for part in uids.chunks(500) {
+                match self.obey(&rules[n], part).await {
+                    Ok(label) => match to.iter_mut().find(|(l, _)| *l == label) {
+                        Some((_, count)) => *count += part.len(),
+                        None => to.push((label, part.len())),
+                    },
+                    // The server said no, for example because the folder is gone. The mail stays
+                    // in the inbox and the other filters still work.
+                    Err(e) if harmless(&e) => {
+                        self.emit(Event::Failed(format!("A filter could not {}: {e:#}", rules[n].action())));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(to)
+    }
+
+    /// Does what a filter says. The answer is the name of the folder.
+    async fn obey(&mut self, f: &Filter, uids: &[u32]) -> Result<String> {
+        let to = match &f.to {
+            To::Inbox => "INBOX".to_string(),
+            To::Trash => self.special(Kind::Trash).await?.context("this account has no Trash folder")?,
+            To::Junk => self.special(Kind::Junk).await?.context("this account has no Spam folder")?,
+            To::Archive => self.archive().await?,
+            To::Folder(p) => p.clone(),
+        };
+        if f.star {
+            self.store("INBOX", uids, "+FLAGS.SILENT (\\Flagged)").await?;
+        }
+        if f.read {
+            self.store("INBOX", uids, "+FLAGS.SILENT (\\Seen)").await?;
+        }
+        if to != "INBOX" {
+            self.transfer("INBOX", uids, &to).await?;
+        }
+        Ok(self.folders.iter().find(|f| f.path == to).map_or_else(|| utf7::decode(&to), |f| f.label.clone()))
+    }
+
+    async fn update(&mut self, open: &mut Open, known: bool, exists: u32) -> Result<Vec<Envelope>> {
+        let newest = open.mails.keys().next_back().copied();
+        if !known || newest.is_none() {
+            open.mails.clear();
+            if exists > 0 {
+                let first = exists.saturating_sub(PAGE - 1).max(1);
+                for e in self.fetch(format!("{first}:*"), false).await? {
+                    open.mails.insert(e.uid, e);
+                }
+            }
+            open.more = exists > PAGE;
+            // Mail in an inbox that was empty a moment ago is new, mail seen for the first time is not.
+            return Ok(if known { open.mails.values().filter(|e| !e.seen).cloned().collect() } else { Vec::new() });
+        }
+        let newest = newest.unwrap();
+        let oldest = *open.mails.keys().next().unwrap();
+        let s = self.session().await?;
+        let present = within(NORMAL, async {
+            s.uid_fetch(format!("{oldest}:*"), "(UID FLAGS)").await?.try_collect::<Vec<_>>().await
+        })
+        .await?;
+        let mut flags = HashMap::new();
+        for f in present.iter().filter(|f| !f.flags().any(|f| f == ImapFlag::Deleted)) {
+            if let Some(uid) = f.uid.filter(|u| *u >= oldest) {
+                flags.insert(uid, f);
+            }
+        }
+        open.mails.retain(|uid, e| match flags.get(uid) {
+            Some(f) => {
+                apply_flags(e, f.flags());
+                true
+            }
+            None => false,
+        });
+        let mut missing: Vec<_> = flags.keys().filter(|u| !open.mails.contains_key(u)).copied().collect();
+        missing.sort_unstable();
+        let mut arrived = Vec::new();
+        for part in missing.chunks(200) {
+            let set = part.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            for e in self.fetch(set, true).await? {
+                if e.uid > newest && !e.seen {
+                    arrived.push(e.clone());
+                }
+                open.mails.insert(e.uid, e);
+            }
+        }
+        // Emptied by other programs: the next refresh loads the first page again.
+        open.more = open.more && exists as usize > open.mails.len();
+        Ok(arrived)
+    }
+
+    async fn older(&mut self, path: &str) -> Result<()> {
+        let Some(oldest) = self.open.get(path).and_then(|o| o.mails.keys().next().copied()) else {
+            return self.refresh(path).await;
+        };
+        let mut uids: Vec<u32> = Vec::new();
+        if oldest > 1 {
+            let s = self.select(path).await?;
+            uids.extend(within(NORMAL, s.uid_search(format!("UID 1:{} UNDELETED", oldest - 1))).await?);
+        }
+        uids.retain(|u| *u < oldest);
+        uids.sort_unstable();
+        let page = uids.split_off(uids.len().saturating_sub(PAGE as usize));
+        let set = page.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let mails = if page.is_empty() { Vec::new() } else { self.fetch(set, true).await? };
+        if let Some(o) = self.open.get_mut(path) {
+            o.mails.extend(mails.into_iter().map(|e| (e.uid, e)));
+            o.more = !uids.is_empty();
+        }
+        self.publish(path);
+        Ok(())
+    }
+
+    async fn read(&mut self, path: &str, uid: u32) -> Result<()> {
+        let s = self.select(path).await?;
+        let found = within(LONG, async {
+            s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await
+        })
+        .await?;
+        let raw = found.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
+        let raw = raw.context("This message is no longer on the server")?.to_vec();
+        self.emit(Event::Body { path: path.into(), uid, raw: Arc::new(raw) });
+        Ok(())
+    }
+
+    async fn store(&mut self, path: &str, uids: &[u32], change: &str) -> Result<()> {
+        let s = self.select(path).await?;
+        within(NORMAL, async {
+            s.uid_store(join(uids), change).await?.try_collect::<Vec<_>>().await.map(drop)
+        })
+        .await
+    }
+
+    async fn set_flag(&mut self, path: &str, uids: &[u32], flag: Flag, on: bool) -> Result<()> {
+        let sign = if on { '+' } else { '-' };
+        self.store(path, uids, &format!("{sign}FLAGS.SILENT ({})", flag.imap())).await?;
+        let mut unread = self.folders.iter().find(|f| f.path == path).map_or(0, |f| f.unread);
+        if let Some(o) = self.open.get_mut(path) {
+            for uid in uids {
+                let Some(e) = o.mails.get_mut(uid) else { continue };
+                match flag {
+                    Flag::Seen if e.seen != on => {
+                        e.seen = on;
+                        unread = if on { unread.saturating_sub(1) } else { unread + 1 };
+                    }
+                    Flag::Seen => {}
+                    Flag::Flagged => e.flagged = on,
+                    Flag::Answered => e.answered = on,
+                }
+            }
+        }
+        if flag == Flag::Seen {
+            self.set_unread(path, unread);
+        }
+        self.publish(path);
+        Ok(())
+    }
+
+    async fn move_to(&mut self, path: &str, uids: &[u32], to: &str) -> Result<()> {
+        if path == to {
+            return Ok(());
+        }
+        self.transfer(path, uids, to).await?;
+        self.gone(path, uids).await
+    }
+
+    async fn transfer(&mut self, path: &str, uids: &[u32], to: &str) -> Result<()> {
+        let moves = self.caps.moves;
+        let s = self.select(path).await?;
+        if moves {
+            return within(LONG, s.uid_mv(join(uids), to)).await;
+        }
+        within(LONG, s.uid_copy(join(uids), to)).await?;
+        self.remove(path, uids).await
+    }
+
+    async fn erase(&mut self, path: &str, uids: &[u32]) -> Result<()> {
+        self.remove(path, uids).await?;
+        self.gone(path, uids).await
+    }
+
+    /// Marks messages as deleted and expunges them, without touching those that another
+    /// program marked. Where that is impossible they stay marked, which hides them here.
+    async fn remove(&mut self, path: &str, uids: &[u32]) -> Result<()> {
+        self.store(path, uids, "+FLAGS.SILENT (\\Deleted)").await?;
+        let uidplus = self.caps.uidplus;
+        let s = self.select(path).await?;
+        if uidplus {
+            within(LONG, async { s.uid_expunge(join(uids)).await?.try_collect::<Vec<_>>().await.map(drop) }).await
+        } else {
+            let marked = within(NORMAL, s.uid_search("DELETED")).await?;
+            if marked.iter().all(|u| uids.contains(u)) {
+                within(LONG, async { s.expunge().await?.try_collect::<Vec<_>>().await.map(drop) }).await?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn gone(&mut self, path: &str, uids: &[u32]) -> Result<()> {
+        if let Some(o) = self.open.get_mut(path) {
+            o.mails.retain(|u, _| !uids.contains(u));
+        }
+        self.publish(path);
+        self.count_selected(path).await
+    }
+
+    fn dispatch(&self, ticket: u32, mail: Box<Outgoing>) {
+        let (account, password) = (self.account.clone(), self.password.clone());
+        let (tx, emit) = (self.tx.clone(), self.emit.clone());
+        // Sending happens beside the queue: a large attachment must not block reading.
+        tokio::spawn(async move {
+            let result = async {
+                let message = smtp::build(&account, &mail, false)?;
+                let raw = message.formatted();
+                smtp::send(&account, &smtp_password(&account, &password), message).await?;
+                anyhow::Ok(raw)
+            };
+            match result.await {
+                Ok(raw) => drop(tx.send(Job::Sent { ticket, raw, mail })),
+                Err(e) => emit(Event::Undone { ticket, error: format!("{e:#}") }),
+            }
+        });
+    }
+
+    async fn file_sent(&mut self, ticket: u32, raw: Vec<u8>, mail: Outgoing) {
+        let mut note = None;
+        // Gmail files a copy of everything that goes through its SMTP server by itself.
+        if !self.account.is_gmail() {
+            let copy = async {
+                let sent = self.special(Kind::Sent).await?.context("there is no Sent folder")?;
+                self.append(&sent, "(\\Seen)", &raw).await
+            };
+            if let Err(e) = copy.await {
+                note = Some(format!("The message was sent, but no copy could be saved: {e:#}"));
+            }
+        }
+        if let Some((path, uid)) = &mail.answers {
+            let _ = self.set_flag(path, &[*uid], Flag::Answered, true).await;
+        }
+        if let Some((path, uid)) = &mail.draft
+            && let Err(e) = self.erase(path, &[*uid]).await
+        {
+            note = note.or(Some(format!("The message was sent, but its draft is still there: {e:#}")));
+        }
+        self.emit(Event::Done { ticket, note });
+    }
+
+    async fn save_draft(&mut self, mail: &Outgoing) -> Result<Option<String>> {
+        let raw = smtp::build(&self.account, mail, true)?.formatted();
+        let drafts = self.special(Kind::Drafts).await?.context("This account has no Drafts folder")?;
+        self.append(&drafts, "(\\Seen \\Draft)", &raw).await?;
+        let mut note = None;
+        if let Some((path, uid)) = &mail.draft
+            && let Err(e) = self.erase(path, &[*uid]).await
+        {
+            note = Some(format!("The draft was saved, but the older version is still there: {e:#}"));
+        }
+        if self.open.contains_key(&drafts) {
+            let _ = self.refresh(&drafts).await;
+        }
+        Ok(note)
+    }
+
+    async fn append(&mut self, path: &str, flags: &str, raw: &[u8]) -> Result<()> {
+        let s = self.session().await?;
+        let r = within(LONG, s.append(path, Some(flags), None, raw)).await;
+        if r.as_ref().is_err_and(|e| !harmless(e)) {
+            self.session = None;
+            self.selected = None;
+        }
+        r
+    }
+}
+
+fn smtp_password(account: &Account, password: &str) -> String {
+    if account.is_gmail() { password.replace(char::is_whitespace, "") } else { password.into() }
+}
+
+/// Signs in to both servers, to check settings before they are saved.
+pub async fn test(account: &Account, password: &str) -> Result<()> {
+    let (mut s, _) = connect(account, password).await?;
+    let _ = timeout(SHORT, s.logout()).await;
+    smtp::test(account, &smtp_password(account, password)).await
+}
+
+fn join(uids: &[u32]) -> String {
+    uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+fn apply_flags<'a>(e: &mut Envelope, flags: impl Iterator<Item = ImapFlag<'a>>) {
+    (e.seen, e.flagged, e.answered) = (false, false, false);
+    for f in flags {
+        match f {
+            ImapFlag::Seen => e.seen = true,
+            ImapFlag::Flagged => e.flagged = true,
+            ImapFlag::Answered => e.answered = true,
+            _ => {}
+        }
+    }
+}
+
+struct Raw {
+    path: String,
+    delimiter: String,
+    selectable: bool,
+    kind: Option<Kind>,
+}
+
+/// Orders the folders as a tree, special ones first, and recognises them by name on servers
+/// that do not say which is which.
+fn arrange(raw: Vec<Raw>) -> Vec<Folder> {
+    const NAMES: [(Kind, &[&str]); 5] = [
+        (Kind::Drafts, &["drafts", "draft", "brouillons"]),
+        (Kind::Sent, &["sent", "sent items", "sent messages", "sent mail", "envoyés", "messages envoyés", "éléments envoyés"]),
+        (Kind::Archive, &["archive", "archives"]),
+        (Kind::Junk, &["junk", "spam", "junk e-mail", "junk email", "indésirables", "courrier indésirable"]),
+        (Kind::Trash, &["trash", "deleted", "deleted items", "deleted messages", "bin", "corbeille", "éléments supprimés"]),
+    ];
+    // On some servers everything is stored below the inbox. The tree shows them side by side.
+    let nested = |r: &Raw| r.path.len() > 6 && r.path.is_char_boundary(5) && r.path[..5].eq_ignore_ascii_case("INBOX") && r.path[5..].starts_with(&r.delimiter);
+    let mut kinds: Vec<Option<Kind>> = raw.iter().map(|r| if r.path.eq_ignore_ascii_case("INBOX") { Some(Kind::Inbox) } else { r.kind }).collect();
+    for (kind, names) in NAMES {
+        if kinds.contains(&Some(kind)) {
+            continue;
+        }
+        let top = |r: &Raw| {
+            let p = if nested(r) { &r.path[5 + r.delimiter.len()..] } else { &r.path };
+            utf7::decode(p).to_lowercase()
+        };
+        if let Some(i) = names.iter().find_map(|n| raw.iter().position(|r| r.selectable && top(r) == *n)) {
+            kinds[i] = kinds[i].or(Some(kind));
+        }
+    }
+    let kind_of: HashMap<&str, Kind> =
+        raw.iter().zip(&kinds).map(|(r, k)| (r.path.as_str(), k.unwrap_or(Kind::Plain))).collect();
+    let mut rows: Vec<(Vec<(Kind, String)>, Folder)> = raw
+        .iter()
+        .map(|r| {
+            let skip = if nested(r) { 5 + r.delimiter.len() } else { 0 };
+            let (mut key, mut end) = (Vec::new(), skip);
+            let mut label = String::new();
+            for part in r.path[skip..].split(r.delimiter.as_str()) {
+                if end > skip {
+                    end += r.delimiter.len();
+                }
+                end += part.len();
+                label = mime::clean(&utf7::decode(part));
+                key.push((kind_of.get(&r.path[..end]).copied().unwrap_or(Kind::Plain), label.to_lowercase()));
+            }
+            let kind = kind_of[r.path.as_str()];
+            if kind == Kind::Inbox {
+                label = "Inbox".into();
+            }
+            let f = Folder { path: r.path.clone(), label, depth: key.len() - 1, kind, selectable: r.selectable, unread: 0 };
+            (key, f)
+        })
+        .collect();
+    // "[Gmail]" only holds the special folders, they are easier to find beside the others.
+    let wrappers: Vec<String> = rows.iter().filter(|(_, f)| !f.selectable && f.path == "[Gmail]" || f.path == "[Google Mail]").map(|(_, f)| f.path.clone()).collect();
+    for w in wrappers {
+        rows.retain(|(_, f)| f.path != w);
+        for (key, f) in &mut rows {
+            if f.path.starts_with(&format!("{w}/")) {
+                key.remove(0);
+                f.depth -= 1;
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, f)| f).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(path: &str, d: &str, kind: Option<Kind>) -> Raw {
+        Raw { path: path.into(), delimiter: d.into(), selectable: path != "[Gmail]", kind }
+    }
+    fn show(f: Vec<Folder>) -> Vec<String> {
+        f.iter().map(|f| format!("{}{}:{:?}", "-".repeat(f.depth), f.label, f.kind)).collect()
+    }
+
+    #[test]
+    fn gmail_folders() {
+        let list = vec![
+            raw("Courses", "/", None),
+            raw("Courses/Crypto", "/", None),
+            raw("INBOX", "/", None),
+            raw("[Gmail]", "/", None),
+            raw("[Gmail]/Tous les messages", "/", Some(Kind::All)),
+            raw("[Gmail]/Corbeille", "/", Some(Kind::Trash)),
+            raw("[Gmail]/Messages envoy&AOk-s", "/", Some(Kind::Sent)),
+        ];
+        assert_eq!(
+            show(arrange(list)),
+            ["Inbox:Inbox", "Messages envoyés:Sent", "Corbeille:Trash", "Tous les messages:All", "Courses:Plain", "-Crypto:Plain"]
+        );
+    }
+
+    #[test]
+    fn folders_below_the_inbox() {
+        let list = vec![raw("INBOX", ".", None), raw("INBOX.Sent", ".", None), raw("INBOX.Trash", ".", None), raw("INBOX.Work.2026", ".", None), raw("INBOX.Work", ".", None)];
+        assert_eq!(show(arrange(list)), ["Inbox:Inbox", "Sent:Sent", "Trash:Trash", "Work:Plain", "-2026:Plain"]);
+    }
+
+    #[test]
+    fn passwords_stay_off_open_networks() {
+        assert!(Server::new("imap.x.tn", 143, Security::None).check().is_err());
+        assert!(Server::new("127.0.0.1", 1143, Security::None).check().is_ok());
+    }
+}

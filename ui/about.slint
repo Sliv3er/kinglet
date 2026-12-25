@@ -1,0 +1,32 @@
+import { AboutSlint } from "std-widgets.slint";
+import { Theme, PlainButton } from "theme.slint";
+
+export component AboutWindow inherits Window {
+    in property <string> version;
+    callback website;
+    callback done;
+    title: "About Kinglet";
+    icon: @image-url("../assets/kinglet.png");
+    width: 380px;
+    height: 400px;
+    background: Theme.bar;
+    default-font-size: 13px;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 8px;
+        Image { source: @image-url("../assets/kinglet.png"); height: 88px; image-fit: contain; }
+        Text { text: "Kinglet " + root.version; font-size: 18px; font-weight: 600; color: Theme.text; horizontal-alignment: center; }
+        Text { text: "A small mail program for Windows."; color: Theme.text; horizontal-alignment: center; }
+        TouchArea {
+            height: 20px;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Source code and help";
+            accessible-action-default => { root.website(); }
+            clicked => { root.website(); }
+            Text { text: "Source code and help"; color: Theme.accent; }
+        }
+        AboutSlint { vertical-stretch: 1; }
+        HorizontalLayout { alignment: center; PlainButton { text: "Close"; clicked => { root.done(); } } }
+    }
+}

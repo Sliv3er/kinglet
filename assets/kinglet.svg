@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- The open envelope behind the bird -->
+  <path d="M12 124 L114 38 Q128 27 142 38 L244 124 V150 H12 Z" fill="#0B4A92"/>
+  <!-- The kinglet: olive, paler below, a gold crown between two dark stripes -->
+  <path d="M58 200 C50 142 58 98 84 74 C108 50 160 48 182 78 C200 104 204 150 198 200 Z" fill="#7F9145"/>
+  <path d="M98 200 C104 158 138 134 197 134 C201 156 201 180 198 200 Z" fill="#D9DBB4"/>
+  <path d="M66 98 C74 56 124 28 164 46 C178 52 187 63 191 77 C160 64 104 66 66 98 Z" fill="#22251C"/>
+  <path d="M82 78 C98 46 140 34 164 52 C171 57 175 62 178 68 C148 58 110 60 82 78 Z" fill="#FFC21A"/>
+  <circle cx="156" cy="97" r="17" fill="#F2F0DC"/>
+  <circle cx="157" cy="97" r="11.500" fill="#16181A"/>
+  <circle cx="161" cy="93" r="3.600" fill="#fff"/>
+  <path d="M189 91 L225 103 L191 113 Q195 102 189 91 Z" fill="#22251C"/>
+  <!-- The front of the envelope -->
+  <path d="M12 124 L128 196 L244 124 V212 Q244 236 220 236 H36 Q12 236 12 212 Z" fill="#1F7FE5"/>
+  <path d="M19 229 L111 165 Q128 153 145 165 L237 229 Q230 236 220 236 H36 Q26 236 19 229 Z" fill="#5AA9F8"/>
+</svg>

@@ -1,0 +1,164 @@
+import { LineEdit, ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
+import { Theme, Label, PlainButton } from "theme.slint";
+
+export struct FilterRow {
+    on: bool,
+    condition: string,
+    action: string,
+    account: string,
+}
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> text <=> edit.text;
+    in property <string> placeholder;
+    callback done <=> edit.accepted;
+    forward-focus: edit;
+    spacing: 10px;
+    Label { text: root.label; width: 90px; horizontal-alignment: right; }
+    edit := LineEdit { font-size: 13px; placeholder-text: root.placeholder; accessible-label: root.label; }
+}
+
+component Choice inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> model;
+    in-out property <int> index;
+    callback chosen(int);
+    spacing: 10px;
+    Label { text: root.label; width: 90px; horizontal-alignment: right; }
+    ComboBox { model: root.model; current-index <=> root.index; selected => { root.chosen(self.current-index); } }
+}
+
+export component FiltersWindow inherits Window {
+    in property <[FilterRow]> filters;
+    in-out property <int> current: -1;
+    // The form takes the place of the list while a filter is written.
+    in-out property <bool> editing;
+    in property <bool> existing;
+    in-out property <string> from <=> from-text;
+    in-out property <string> recipient <=> recipient-text;
+    in-out property <string> subject <=> subject-text;
+    in property <[string]> accounts;
+    in-out property <int> account;
+    in property <[string]> places;
+    in-out property <int> place;
+    in-out property <bool> mark-read;
+    in-out property <bool> star;
+    in-out property <bool> run-too;
+    in property <string> error;
+    property <string> from-text;
+    property <string> recipient-text;
+    property <string> subject-text;
+    callback add;
+    callback edit(int);
+    callback remove(int);
+    callback up(int);
+    callback toggle(int);
+    callback run;
+    callback save;
+    callback back;
+    callback account-chosen;
+    callback done;
+
+    title: !editing ? "Filters" : existing ? "Edit filter" : "New filter";
+    icon: @image-url("../assets/kinglet.png");
+    preferred-width: 600px;
+    preferred-height: 440px;
+    min-width: 520px;
+    min-height: 420px;
+    background: Theme.bar;
+    default-font-size: 13px;
+
+    if !root.editing: VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text { text: "Mail that fits a filter is sorted before it reaches your inbox, without an alert. The first filter that fits decides."; color: Theme.soft; wrap: word-wrap; }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.page;
+            border-width: 1px;
+            border-color: Theme.line;
+            if root.filters.length == 0: Text { text: "No filters yet"; color: Theme.soft; }
+            if root.filters.length > 0: ScrollView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-width: self.visible-width;
+                content-height: root.filters.length * 48px;
+                for f[i] in root.filters: Rectangle {
+                    x: 0;
+                    y: i * 48px;
+                    width: parent.width;
+                    height: 48px;
+                    background: i == root.current ? Theme.selected : area.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: f.condition + ", " + f.action;
+                    area := TouchArea {
+                        clicked => { root.current = i; }
+                        double-clicked => { root.edit(i); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            CheckBox { checked: f.on; accessible-label: "Use this filter"; toggled => { root.toggle(i); } }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            opacity: f.on ? 1 : 0.55;
+                            Label { text: f.condition; font-weight: 600; }
+                            Label { text: f.action; color: Theme.soft; }
+                        }
+                        Label { text: f.account; color: Theme.soft; font-size: 12px; min-width: min(self.preferred-width, 190px); horizontal-stretch: 0; }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            PlainButton { text: "New filter"; primary: true; clicked => { root.add(); } }
+            PlainButton { text: "Edit"; enabled: root.current >= 0; clicked => { root.edit(root.current); } }
+            PlainButton { text: "Move up"; enabled: root.current > 0; clicked => { root.up(root.current); } }
+            PlainButton { text: "Remove"; enabled: root.current >= 0; clicked => { root.remove(root.current); } }
+            Rectangle { horizontal-stretch: 1; }
+            PlainButton { text: "Run on the inbox now"; enabled: root.filters.length > 0; clicked => { root.run(); } }
+            PlainButton { text: "Close"; clicked => { root.done(); } }
+        }
+    }
+
+    if root.editing: VerticalLayout {
+        padding: 20px;
+        spacing: 8px;
+        Text { text: "Fill one field or more, all of them must fit. Commas separate words, one of which is enough."; color: Theme.soft; wrap: word-wrap; }
+        Field { label: "From has"; text <=> root.from-text; placeholder: "news@shop.com, promo"; done => { root.save(); } init => { self.focus(); } }
+        Field { label: "To or Cc has"; text <=> root.recipient-text; done => { root.save(); } }
+        Field { label: "Subject has"; text <=> root.subject-text; done => { root.save(); } }
+        Rectangle { height: 4px; }
+        Choice { label: "For"; model: root.accounts; index <=> root.account; chosen => { root.account-chosen(); } }
+        Choice { label: "Then"; model: root.places; index <=> root.place; }
+        HorizontalLayout {
+            padding-left: 100px;
+            spacing: 20px;
+            alignment: start;
+            CheckBox { text: "Mark as read"; checked <=> root.mark-read; }
+            CheckBox { text: "Add a star"; checked <=> root.star; }
+        }
+        HorizontalLayout {
+            padding-left: 100px;
+            alignment: start;
+            CheckBox { text: "Also sort the mail that is already in the inbox"; checked <=> root.run-too; }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Text { text: root.error; color: Theme.error; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            PlainButton { text: "Cancel"; clicked => { root.back(); } }
+            PlainButton { text: "Save filter"; primary: true; clicked => { root.save(); } }
+        }
+    }
+}

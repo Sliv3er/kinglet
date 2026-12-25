@@ -1,0 +1,127 @@
+import { LineEdit, TextEdit, ComboBox } from "std-widgets.slint";
+import { Theme, Icons, Label, ToolButton, Ask } from "theme.slint";
+import { FileRow } from "types.slint";
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> text <=> edit.text;
+    in property <bool> enabled: true;
+    forward-focus: edit;
+    spacing: 8px;
+    Label { text: root.label; color: Theme.soft; width: 56px; horizontal-alignment: right; }
+    edit := LineEdit { enabled: root.enabled; font-size: 13px; accessible-label: root.label; }
+}
+
+export component ComposeWindow inherits Window {
+    in property <[string]> senders;
+    in-out property <int> sender;
+    in-out property <string> to <=> to-field.text;
+    in-out property <string> cc <=> cc-field.text;
+    in-out property <string> bcc <=> bcc-field.text;
+    in-out property <string> subject <=> subject-field.text;
+    in-out property <string> body <=> body-edit.text;
+    in property <[FileRow]> files;
+    in property <bool> busy;
+    in property <string> busy-text;
+    in property <string> error;
+    in property <string> ask-title;
+    in property <string> ask-text;
+    in property <[string]> ask-buttons;
+    callback send;
+    callback save;
+    callback attach;
+    callback remove-file(int);
+    callback answer(int);
+    public function focus-to() { to-field.focus(); }
+    public function focus-body() { body-edit.focus(); body-edit.set-selection-offsets(0, 0); }
+
+    title: subject == "" ? "New message" : subject;
+    icon: @image-url("../assets/kinglet.png");
+    preferred-width: 760px;
+    preferred-height: 620px;
+    min-width: 460px;
+    min-height: 380px;
+    background: Theme.bar;
+    default-font-size: 13px;
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (e.modifiers.control && e.text == Key.Return && !root.busy) { root.send(); return accept; }
+            if (e.modifiers.control && e.text == "s" && !root.busy) { root.save(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 4px;
+                ToolButton { icon: Icons.send; text: "Send"; hint: "Send (Ctrl+Enter)"; primary: true; enabled: !root.busy; clicked => { root.send(); } }
+                ToolButton { icon: Icons.attach; text: "Attach"; enabled: !root.busy; clicked => { root.attach(); } }
+                ToolButton { icon: Icons.save; text: "Save as draft"; enabled: !root.busy; clicked => { root.save(); } }
+                Label { text: root.busy ? root.busy-text : ""; color: Theme.soft; horizontal-stretch: 1; horizontal-alignment: right; }
+            }
+            if root.error != "": Rectangle {
+                background: Theme.error-back;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-left: 16px;
+                    Text { text: root.error; color: Theme.error; font-size: 13px; wrap: word-wrap; }
+                }
+            }
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 4px;
+                spacing: 6px;
+                vertical-stretch: 0;
+                if root.senders.length > 1: HorizontalLayout {
+                    spacing: 8px;
+                    Label { text: "From"; color: Theme.soft; width: 56px; horizontal-alignment: right; }
+                    ComboBox {
+                        model: root.senders;
+                        current-index <=> root.sender;
+                        enabled: !root.busy;
+                    }
+                }
+                to-field := Field { label: "To"; enabled: !root.busy; }
+                cc-field := Field { label: "Cc"; enabled: !root.busy; }
+                bcc-field := Field { label: "Bcc"; enabled: !root.busy; }
+                subject-field := Field { label: "Subject"; enabled: !root.busy; }
+                for f[i] in root.files: HorizontalLayout {
+                    padding-left: 64px;
+                    spacing: 6px;
+                    height: 24px;
+                    VerticalLayout { alignment: center; Image { source: Icons.file; width: 16px; height: 16px; colorize: Theme.soft; } }
+                    Label { text: f.name; horizontal-stretch: 0; }
+                    Label { text: f.size; color: Theme.soft; horizontal-stretch: 0; min-width: self.preferred-width; }
+                    drop := TouchArea {
+                        width: 20px;
+                        enabled: !root.busy;
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Remove " + f.name;
+                        accessible-action-default => { root.remove-file(i); }
+                        clicked => { root.remove-file(i); }
+                        Image { source: Icons.close; width: 14px; height: 14px; colorize: drop.has-hover ? Theme.text : Theme.soft; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 0px;
+                vertical-stretch: 1;
+                body-edit := TextEdit {
+                    enabled: !root.busy;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                    accessible-label: "Message";
+                }
+            }
+        }
+    }
+    if root.ask-buttons.length > 0: Ask {
+        title: root.ask-title;
+        text: root.ask-text;
+        buttons: root.ask-buttons;
+        answer(i) => { root.answer(i); }
+    }
+}
