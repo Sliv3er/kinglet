@@ -1,6 +1,6 @@
 [package]
 name = "kinglet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -22,7 +22,7 @@ ego-tree = "0.11"
 getrandom = "0.3"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 windows-registry = "0.101"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_NetworkManagement_Dns"] }
 raw-window-handle = "0.6"
 keyring = { version = "3", features = ["windows-native"] }
 tauri-winrt-notification = "0.9"
@@ -33,6 +33,7 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rfd = "0.18"
 anyhow = "1"
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [build-dependencies]
 slint-build = "1.19"

@@ -10,6 +10,7 @@ mod live;
 mod mime;
 mod model;
 mod notify;
+mod page;
 mod richtext;
 mod smtp;
 mod utf7;

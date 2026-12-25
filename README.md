@@ -2,7 +2,7 @@
 
 <h1 align="center">Kinglet</h1>
 
-<p align="center">A small, native mail program for Windows, written in Rust.<br>One file, no browser engine inside, nothing to install.</p>
+<p align="center">A small, native mail program for Windows, written in Rust.<br>One small file, nothing to install.</p>
 
 ![Reading a message in Kinglet](docs/images/reading.png)
 
@@ -16,10 +16,13 @@ Mozilla.
 
 - **Several accounts**, with their inboxes together in one list or apart. Gmail and any other
   provider with IMAP and SMTP.
-- **Finds the servers** from your address.
+- **Finds the servers** from your address, also when your school or company has its mail at Google
+  or another known provider.
 - **New mail at once.** The server tells Kinglet when something arrives, and Windows shows an
   alert. Clicking it opens the message. The taskbar button flashes too.
-- **Filters** that move mail to Trash, Spam, Archive or any folder before it reaches the inbox.
+- **Filters like Thunderbird's**, with the same rules and actions. They work before mail reaches
+  the inbox.
+- **Text first, full HTML with one click** for the messages that need it.
 - **Conversations made simple:** reply, reply all, forward, drafts, attachments both ways.
 - **Folders, stars, archive, moving, selecting many** messages, by mouse or keyboard.
 - **Follows the light or dark setting** of Windows.
@@ -43,35 +46,62 @@ Google does not accept your normal password from mail programs like this one. Yo
 
 ### Other providers
 
-Enter your address and password. If Kinglet does not know the provider, it shows the servers it
-guessed so you can correct them. Outlook.com and Microsoft 365 do not work, see
+Enter your address and password. If your provider offers app passwords, use one. If Kinglet does not
+find the servers for sure, it shows its best guess so you can correct it. Any server that accepts a
+password over IMAP should work. Outlook.com and Microsoft 365 do not work, see
 [Limits](#limits).
 
 ## Filters
 
-**Filters › Filters…** lists them. To start from a message, right-click it and choose
-**Filter messages like this…**, which fills in the sender.
+They work like Thunderbird's, with the same two windows. Open **Filters › Message filters…**, or
+right-click a message and choose **Create filter from message…**, which fills in the sender.
 
-![Writing a filter](docs/images/new-filter.png)
+![The Filter Rules window](docs/images/filter-rules.png)
 
-| Field | Meaning |
+A filter has a name, one or more moments, rules and actions:
+
+| Part | What you can choose |
 | --- | --- |
-| From has | Part of the sender's name or address |
-| To or Cc has | Part of a recipient, handy for mailing lists |
-| Subject has | Part of the subject |
-| For | One account or all of them |
-| Then | Trash, Spam, Archive, one of the account's folders, or stay in the inbox |
+| Apply filter when | Manually Run, Getting New Mail, Archiving, After Sending, Periodically (every 10 minutes, on the inbox) |
+| Match | All of the rules, any of them, or every message |
+| Look at | Subject, From, Body, Date, Priority, Status, To, Cc, To or Cc, Age In Days, Size, From/To/Cc/Bcc, Attachment Status, or any header line you name with **Customize…** |
+| Condition | contains, doesn't contain, is, isn't, begins with, ends with, is before, is after, is higher or lower than, is greater or less than, depending on the field |
+| Actions | Move or copy to a folder, forward, mark as read or unread, add a star, delete, stop filter execution |
 
-- Every field you fill must fit. Inside a field, commas mean "or": `news@shop.com, promo`.
+**To send certain mail to the Trash instead of the inbox:** make a rule such as *From contains
+shop.com*, choose *Delete Message* as the action, and press OK.
+
+![The Message Filters window](docs/images/filters.png)
+
+- Each account has its own filters. They run from top to bottom, and a message can be handled by
+  several, until one moves it, deletes it or says stop.
 - Capital letters make no difference.
-- The first filter in the list that fits decides. **Move up** changes the order.
-- Filtered mail never appears in the inbox and raises no alert. The status line says what was moved.
+- Filtered mail never appears in the inbox and raises no alert. **Filter Log** shows what each
+  filter did since Kinglet was opened.
 - Mail that arrived while Kinglet was closed is filtered when you open it. Mail that was already
-  there before the first start is left alone, unless you choose **Run filters on the inbox now**.
+  there is left alone until you choose a folder and press **Run Now**.
+- **Run Now** also runs selected filters that are turned off.
+- The Body rule reads the first 512 KB of a message.
 
 Filters work **while Kinglet is running**. Your phone may show a message until then. "Trash" is the
 Trash folder of the mail account, so everything filtered there is also in the Trash on your other
 devices, and your provider empties it on its own schedule (30 days for Gmail).
+
+Thunderbird's rules about tags, spam status and the address book, and its actions for tags,
+priority, spam status, threads and reply templates, are missing because Kinglet does not have those
+things.
+
+## Text or HTML
+
+A message opens as text, with its headings, lists and links. The **Text / HTML** switch next to the
+subject (Ctrl+H) shows the page as the sender designed it, with colours, layout and pictures.
+
+![The same message as full HTML](docs/images/html.png)
+
+The HTML view uses Microsoft Edge WebView2, which is part of Windows 11 and of most Windows 10
+computers. It only runs while you use it. Scripts, frames and forms stay off, and links open in your
+browser. Pictures come from the sender's server, which **can tell the sender that you opened the
+message**. As text, nothing is loaded.
 
 ## Keyboard
 
@@ -80,6 +110,7 @@ devices, and your provider empties it on its own schedule (30 days for Gmail).
 | Ctrl+N | New message |
 | Ctrl+R, Ctrl+Shift+R, Ctrl+L | Reply, reply all, forward |
 | F5 | Get messages |
+| Ctrl+H | Text or full HTML |
 | Up and Down, or B and F | Previous and next message |
 | Shift with those, Ctrl+A | Select several, select all |
 | Delete, A | Delete, archive |
@@ -90,29 +121,30 @@ devices, and your provider empties it on its own schedule (30 days for Gmail).
 
 - Passwords are kept in the **Windows Credential Manager**, never in a file.
 - **Nothing is loaded from the internet** when you open a message. Pictures and tracking pixels
-  stay out, and scripts are never run.
+  stay out until you switch that message to HTML. Scripts are never run.
 - A link whose text shows one address but leads to another **asks before opening**.
 - Connections are encrypted and the certificate is checked. Kinglet refuses to send a password
   without encryption, except to a server on the same computer.
-- To find your servers it asks [Mozilla's provider database](https://github.com/thunderbird/autoconfig)
-  about the part after the @, never your full address. It contacts nothing else but your mail servers.
+- To find your servers it uses only the part after the @, never your full address. It asks
+  [Mozilla's provider database](https://github.com/thunderbird/autoconfig), then that domain itself
+  and its mail records, and last tries the usual server names.
 - Saved attachments carry the Windows mark for downloaded files, so its usual warnings still apply.
 
 Settings are in `%APPDATA%\Kinglet`: accounts without passwords, filters, and how far the filters
-got in each inbox. Your mail stays on the server, nothing is copied to disk.
+got in each inbox. Your mail stays on the server, Kinglet copies nothing to disk. The HTML view keeps
+its working files in `%LOCALAPPDATA%\Kinglet` and runs in private mode.
 
 To remove Kinglet, first remove your accounts in the **Accounts** menu, which also deletes their
-passwords. Then delete the exe and that folder.
+passwords. Then delete the exe and those two folders.
 
 ## Limits
 
 - No reading offline and no search.
 - No Outlook.com or Microsoft 365. Microsoft only accepts OAuth sign-in there.
-- HTML mail is shown as text with headings, lists and links, without pictures or page layout.
 - Messages are written as plain text.
 - Alerts and filters stop when the program is closed. If no alert appears, check **Settings › System ›
   Notifications** in Windows.
-- Version 0.1 was tested against a local mail server, see [Testing](docs/DEVELOPMENT.md#testing).
+- It was tested against a local mail server, see [Testing](docs/DEVELOPMENT.md#testing).
   Please [report](https://github.com/Sliv3er/kinglet/issues) providers that misbehave.
 
 ## Build it yourself

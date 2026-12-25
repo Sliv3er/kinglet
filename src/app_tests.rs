@@ -87,7 +87,6 @@ fn demo_off() {
 /// keyboard events. KINGLET_SHOTS=<folder> also saves a picture of every step.
 mod whole {
     use super::*;
-    use crate::filters::{Filter, To};
     use crate::live::{TestServer, account};
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Clipboard, EventLoopProxy, Key as K, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -244,6 +243,8 @@ mod whole {
         let invoice = find("Your invoice for December").unwrap();
         app.pick(invoice, false, false);
         desk.until("invoice", || ui.get_subject() == "Your invoice for December");
+        assert!(ui.get_has_html() && !ui.get_html_shown(), "opens as text");
+        assert_eq!(ui.get_files().row_count(), 0, "the logo is part of the page");
         desk.draw(0, "html", 1240, 760);
         app.copy_all();
         assert!(desk.shared.clipboard.borrow().contains("Fibre 100 Mb/s: 39.900 DT"));
@@ -364,48 +365,118 @@ mod whole {
         ui.global::<Palette>().set_color_scheme(slint::language::ColorScheme::Light);
         desk.draw(0, "small", 760, 480);
 
-        // A filter made from a message. It sorts the inbox, then new mail.
+        // A filter made from a message, in the windows that look like Thunderbird's.
         app.pick(find("Your invoice for December").unwrap(), false, false);
         desk.until("invoice", || ui.get_subject() == "Your invoice for December");
+        let last = || desk.shared.windows.borrow().len() - 1;
         ui.invoke_act("filters".into());
-        let n = desk.shared.windows.borrow().len() - 1;
-        desk.draw(n, "no-filters", 600, 440);
-        ui.invoke_act("filter-message".into());
+        let n = last();
         let w = app.filters_window().unwrap();
-        assert_eq!(w.get_from(), "billing@example.test");
-        assert_eq!(w.get_account(), 1);
-        assert_eq!(w.get_places().iter().map(|p| p.to_string()).collect::<Vec<_>>(), ["Move to Trash", "Move to Spam", "Archive", "Move to Reçus", "Move to Work", "Move to Work/Invoices", "Keep in the inbox"]);
-        desk.draw(n, "new-filter", 600, 440);
-        w.set_from("".into());
-        w.invoke_save();
-        assert!(!w.get_error().is_empty() && w.get_editing(), "a filter for everything is refused");
-        w.set_from("billing@example.test, nobody@example.test".into());
-        w.set_subject("invoice, promo".into());
-        w.set_mark_read(true);
-        w.invoke_save();
-        assert!(!w.get_editing(), "{}", w.get_error());
-        desk.until("sorted on request", || ui.get_status() == "Filters moved 1 message to Trash");
+        desk.draw(n, "no-filters", 640, 520);
+        ui.invoke_act("filter-message".into());
+        let rules = || app.rules_window().unwrap();
+        let r = rules();
+        let row = |i: usize| r.get_rules().row_data(i).unwrap();
+        assert_eq!(r.get_name(), "billing@example.test");
+        assert_eq!((row(0).field, row(0).op, row(0).text.as_str()), (1, 2, "billing@example.test"));
+        assert_eq!(
+            r.get_folders().iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            ["Choose Folder…", "Inbox", "Drafts", "Sent", "Archive", "Trash", "Reçus", "Work", "Work/Invoices"]
+        );
+        desk.draw(last(), "new-filter", 720, 640);
+        r.invoke_save();
+        assert_eq!(r.get_error(), "You must select a target folder");
+        // Another rule, with a field that offers its values, then a header line of its own.
+        r.invoke_add_rule(0);
+        r.get_rules().set_row_data(1, RuleRow { field: 4, ..row(1) });
+        r.invoke_field_chosen(1);
+        assert_eq!((row(1).ops.row_count(), row(1).choices.row_count()), (3, 5));
+        r.invoke_add_rule(1);
+        r.get_rules().set_row_data(2, RuleRow { field: r.get_fields().row_count() as i32 - 1, ..row(2) });
+        r.invoke_field_chosen(2);
+        assert!(r.get_asking_header());
+        desk.draw(last(), "header", 720, 640);
+        r.invoke_header_named("List-Id:".into());
+        assert_eq!(r.get_fields().row_data(row(2).field as usize).unwrap(), "List-Id");
+        r.invoke_add_action(0);
+        r.get_actions().set_row_data(1, ActionRow { kind: 2, ..r.get_actions().row_data(1).unwrap() });
+        r.invoke_kind_chosen(1);
+        r.get_rules().set_row_data(2, RuleRow { text: "promo".into(), ..row(2) });
+        r.get_actions().set_row_data(0, ActionRow { folder: 6, ..r.get_actions().row_data(0).unwrap() });
+        r.get_actions().set_row_data(1, ActionRow { kind: 3, needs: 0, folder: 0, text: "".into() });
+        r.set_error("".into());
+        desk.draw(last(), "rules", 720, 640);
+        r.invoke_remove_action(1);
+        r.invoke_remove_rule(2);
+        r.invoke_remove_rule(1);
+        r.get_actions().set_row_data(0, ActionRow { kind: 6, needs: 0, folder: 0, text: "".into() });
+        r.invoke_save();
+        assert!(app.rules_window().is_none(), "{}", r.get_error());
+        w.set_folder(0);
+        w.invoke_run();
+        desk.until("sorted on request", || w.get_status() == "Filters moved 1 message to Trash");
         desk.until("invoice gone", || find("Your invoice for December").is_none());
-        app.filter_form(None, Filter { on: true, subject: "promo".into(), to: To::Junk, star: true, ..Default::default() });
-        w.set_run_too(false);
-        w.invoke_save();
-        assert_eq!(w.get_filters().row_count(), 2);
-        desk.draw(n, "filters", 600, 440);
-        w.invoke_up(1);
-        w.invoke_toggle(0);
-        assert_eq!(app.filter_list(), config::load_filters().unwrap());
-        let list = app.filter_list();
-        assert!(list[0].subject == "promo" && !list[0].on && list[1].on && list[1].account.as_deref() == Some("sara"));
-        w.invoke_remove(0);
-        w.invoke_edit(0);
-        assert_eq!((w.get_from().as_str(), w.get_place(), w.get_run_too()), ("billing@example.test, nobody@example.test", 0, false));
-        w.set_from("amine@".into());
-        w.invoke_save();
+
+        // More filters: a copied one, a taken name, order, search, on and off, delete.
+        w.invoke_copy();
+        let r = rules();
+        assert_eq!(r.get_name(), "billing@example.test copy");
+        r.set_name("billing@example.test".into());
+        r.invoke_save();
+        assert!(r.get_error().contains("already exists"));
+        r.set_name("Promotions".into());
+        r.get_rules().set_row_data(0, RuleRow { field: 0, op: 0, text: "promo".into(), ..r.get_rules().row_data(0).unwrap() });
+        r.invoke_field_chosen(0);
+        r.invoke_save();
+        assert!(app.rules_window().is_none(), "{}", r.get_error());
+        app.filter_form("sara", None, crate::filters::tests::filter("Everything", vec![], vec![crate::filters::Action::Star]));
+        let r = rules();
+        for i in 0..3 {
+            r.get_matching().set_row_data(i, Choice { checked: i == 2, ..r.get_matching().row_data(i).unwrap() });
+        }
+        r.invoke_matching_chosen();
+        assert!(r.get_every());
+        desk.draw(last(), "every", 720, 640);
+        r.invoke_save();
+        let names = || app.filters_of("sara").iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(), ["Everything", "Promotions", "billing@example.test"]);
+        w.invoke_order("bottom".into());
+        assert_eq!(names(), ["Promotions", "billing@example.test", "Everything"]);
+        w.invoke_order("up".into());
+        w.invoke_order("up".into());
+        w.invoke_order("up".into());
+        w.invoke_order("down".into());
+        assert_eq!(names(), ["Promotions", "Everything", "billing@example.test"]);
+        w.invoke_toggle(-1);
+        assert_eq!(app.filters_of("sara").iter().map(|f| f.on).collect::<Vec<_>>(), [true, false, true]);
+        desk.draw(n, "filters", 640, 520);
+        // The mouse reaches a row, shift takes the rows between.
+        desk.click(n, 100.0, 152.0);
+        assert_eq!(w.get_selected(), 1);
+        w.invoke_pick(0, false, false);
+        w.invoke_pick(2, false, true);
+        assert_eq!(w.get_selected(), 3);
+        w.set_search("every".into());
+        w.invoke_searched();
+        assert_eq!((w.get_filters().row_count(), w.get_can_order(), w.get_count().as_str()), (1, false, "1 of 3"));
+        w.invoke_pick(0, false, false);
+        w.invoke_remove();
+        desk.draw(n, "delete-filter", 640, 520);
+        w.invoke_answer(0);
+        assert_eq!(names().len(), 3);
+        w.invoke_answer(1);
+        assert_eq!(names(), ["Promotions", "billing@example.test"]);
+        assert_eq!(app.filter_lists(), config::load_filters(&[]).unwrap());
+
         ui.set_status("".into());
         crate::live::deliver("Promo of the day");
         desk.until("sorted by itself", || ui.get_status() == "Filters moved 1 message to Trash");
         assert!(find("Promo of the day").is_none());
+        ui.invoke_act("filter-log".into());
+        desk.draw(last(), "log", 680, 380);
         app.close_filters();
+        ui.invoke_act("run-filters".into());
+        desk.until("nothing left to do", || ui.get_status() == "No message fits these filters");
         ui.invoke_act("about".into());
         desk.draw(desk.shared.windows.borrow().len() - 1, "about", 380, 400);
 

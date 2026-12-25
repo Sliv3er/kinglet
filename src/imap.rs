@@ -1,7 +1,7 @@
 //! The mail engine. Each account has two connections, as in Thunderbird: one works through
 //! commands in order, the other stays in IDLE on the inbox and reports changes at once.
 
-use crate::filters::{Filter, Shared, To};
+use crate::filters::{Action, Facts, Filter, Shared, When};
 use crate::model::*;
 use crate::{config, mime, smtp, utf7};
 use anyhow::{Context, Result, anyhow, bail};
@@ -9,7 +9,7 @@ use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Flag as ImapFlag, Mailbox, NameAttribute};
 use async_imap::{Client, Session};
 use futures::TryStreamExt;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -28,6 +28,8 @@ pub const PAGE: u32 = 100;
 const SHORT: Duration = Duration::from_secs(20);
 const NORMAL: Duration = Duration::from_secs(60);
 const LONG: Duration = Duration::from_secs(300);
+/// Between two runs of the periodic filters.
+const PERIOD: Duration = Duration::from_secs(600);
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -158,6 +160,8 @@ enum Job {
     Cmd(Cmd),
     /// The SMTP server took the message, what follows is filing.
     Sent { ticket: u32, raw: Vec<u8>, mail: Box<Outgoing> },
+    /// Filters for a sent message, once its copy with this Message-ID is in the Sent folder.
+    AfterSending { id: String, tries: u32 },
 }
 
 /// A running account. Dropping it closes both connections.
@@ -171,6 +175,8 @@ impl Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = Worker {
             mark: config::mark(&account.id),
+            known: None,
+            forwarded: HashSet::new(),
             filters,
             account: account.clone(),
             password: password.clone(),
@@ -284,6 +290,11 @@ struct Worker {
     filters: Shared,
     /// The validity of the inbox and the last message the filters have seen.
     mark: Option<(u32, u32)>,
+    /// The inbox as the periodic filters know it, so they load every message only once.
+    known: Option<(u32, HashMap<u32, Facts>)>,
+    /// Which filter forwarded which message. A command that is repeated after a lost
+    /// connection must not send twice.
+    forwarded: HashSet<(String, u32)>,
 }
 
 impl Worker {
@@ -295,6 +306,8 @@ impl Worker {
         let mut queue = VecDeque::new();
         let mut tick = tokio::time::interval(LONG);
         tick.reset();
+        let mut period = tokio::time::interval(PERIOD);
+        period.reset();
         loop {
             if queue.is_empty() {
                 tokio::select! {
@@ -302,6 +315,7 @@ impl Worker {
                         Some(j) => queue.push_back(j),
                         None => return,
                     },
+                    _ = period.tick() => queue.push_back(Job::Cmd(Cmd::Periodic)),
                     _ = tick.tick() => {
                         queue.push_back(Job::Cmd(Cmd::Counts));
                         if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
@@ -331,6 +345,7 @@ impl Worker {
     async fn job(&mut self, job: Job) {
         let cmd = match job {
             Job::Sent { ticket, raw, mail } => return self.file_sent(ticket, raw, *mail).await,
+            Job::AfterSending { id, tries } => return self.after_sending(id, tries).await,
             Job::Cmd(Cmd::Send { ticket, mail }) => return self.dispatch(ticket, mail),
             Job::Cmd(Cmd::SaveDraft { ticket, mail }) => {
                 let result = self.save_draft(&mail).await;
@@ -342,9 +357,12 @@ impl Worker {
             }
             Job::Cmd(c) => c,
         };
+        if matches!(cmd, Cmd::RunFilters { .. }) {
+            self.forwarded.clear();
+        }
         let result = self.retry(&cmd).await;
         let Err(e) = result else { return };
-        let background = matches!(cmd, Cmd::Start | Cmd::Counts);
+        let background = matches!(cmd, Cmd::Start | Cmd::Counts | Cmd::Periodic);
         if !background && self.refused.is_none() {
             self.emit(Event::Failed(format!("{e:#}")));
         }
@@ -438,10 +456,25 @@ impl Worker {
                 None => bail!("This account has no Trash folder, nothing was deleted"),
             },
             Cmd::Archive { path, uids } => {
+                let mut left = uids.clone();
+                let rules = self.rules(|w| w.archiving);
+                if !rules.is_empty() {
+                    let mut mails = self.facts(path, uids).await?;
+                    let done = self.apply(path, &mut mails, &rules).await?;
+                    left.retain(|u| !done.gone.contains(u));
+                    if !done.gone.is_empty() {
+                        self.gone(path, &Vec::from_iter(done.gone.iter().copied())).await?;
+                    }
+                    self.sorted(done, false).await?;
+                }
+                if left.is_empty() {
+                    return Ok(());
+                }
                 let to = self.archive().await?;
-                self.move_to(path, uids, &to).await
+                self.move_to(path, &left, &to).await
             }
-            Cmd::RunFilters => self.run_filters().await,
+            Cmd::RunFilters { path, uids, filters } => self.run_filters(path, uids.as_deref(), filters).await,
+            Cmd::Periodic => self.periodic().await,
             Cmd::Send { .. } | Cmd::SaveDraft { .. } => unreachable!("handled by job"),
         }
     }
@@ -543,7 +576,7 @@ impl Worker {
     }
 
     async fn fetch(&mut self, set: String, by_uid: bool) -> Result<Vec<Envelope>> {
-        const WHAT: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE CONTENT-TYPE)])";
+        const WHAT: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
         let s = self.session().await?;
         let found = within(LONG, async {
             if by_uid {
@@ -618,19 +651,24 @@ impl Worker {
                 within(NORMAL, s.uid_search("UID *")).await?.into_iter().max().unwrap_or(0)
             }
         };
-        let mut to = Vec::new();
+        let mut result = Outcome::default();
         let mut done = last;
         match self.mark {
             Some((v, seen)) if v == validity => {
                 if last <= seen {
                     return Ok(false);
                 }
-                if !self.rules().is_empty() {
+                let rules = self.rules(|w| w.incoming);
+                if !rules.is_empty() {
                     let s = self.session().await?;
                     let found = within(NORMAL, s.uid_search(format!("UID {}:* UNDELETED", seen + 1))).await?;
-                    let new: Vec<u32> = found.into_iter().filter(|u| *u > seen).collect();
-                    done = new.iter().copied().fold(last, u32::max);
-                    to = self.sort(new).await?;
+                    let mut new: Vec<u32> = found.into_iter().filter(|u| *u > seen).collect();
+                    new.sort_unstable();
+                    done = new.last().copied().unwrap_or(0).max(last);
+                    for part in new.chunks(200) {
+                        let mut mails = self.facts("INBOX", part).await?;
+                        result.add(self.apply("INBOX", &mut mails, &rules).await?);
+                    }
                 }
             }
             // The first time here: what is already in the inbox stays there.
@@ -640,25 +678,117 @@ impl Worker {
         if let Err(e) = config::set_mark(&self.account.id, (validity, done)) {
             self.emit(Event::Failed(format!("The place reached by the filters could not be saved: {e:#}")));
         }
-        if to.is_empty() {
+        if result.is_empty() {
             return Ok(false);
         }
-        self.sorted(to, false).await?;
+        self.sorted(result, false).await?;
         Ok(true)
     }
 
-    async fn run_filters(&mut self) -> Result<()> {
-        let s = self.select("INBOX").await?;
-        let all = within(NORMAL, s.uid_search("UNDELETED")).await?.into_iter().collect();
-        let to = self.sort(all).await?;
-        self.sorted(to, true).await?;
+    async fn run_filters(&mut self, path: &str, uids: Option<&[u32]>, rules: &[Filter]) -> Result<()> {
+        let mut uids = match uids {
+            Some(u) => u.to_vec(),
+            None => {
+                let s = self.select(path).await?;
+                within(NORMAL, s.uid_search("UNDELETED")).await?.into_iter().collect()
+            }
+        };
+        uids.sort_unstable();
+        let mut result = Outcome::default();
+        for part in uids.chunks(500) {
+            let mut mails = self.facts(path, part).await?;
+            result.add(self.apply(path, &mut mails, rules).await?);
+        }
+        let changed = !result.is_empty();
+        self.sorted(result, true).await?;
+        if changed { self.refresh(path).await } else { Ok(()) }
+    }
+
+    /// The periodic filters meet the whole inbox every time, for rules like "older than 30 days".
+    async fn periodic(&mut self) -> Result<()> {
+        let rules = self.rules(|w| w.periodic);
+        if rules.is_empty() {
+            self.known = None;
+            return Ok(());
+        }
+        let mailbox = self.reselect("INBOX").await?;
+        let validity = mailbox.uid_validity.unwrap_or(0);
+        let mut known = self.known.take().filter(|(v, _)| *v == validity).map(|(_, k)| k).unwrap_or_default();
+        if mailbox.exists == 0 {
+            return Ok(());
+        }
+        let s = self.session().await?;
+        let present = within(LONG, async { s.uid_fetch("1:*", "(UID FLAGS)").await?.try_collect::<Vec<_>>().await }).await?;
+        let mut flags: HashMap<u32, Vec<ImapFlag>> = HashMap::new();
+        for f in &present {
+            let of_mail: Vec<_> = f.flags().collect();
+            if let Some(uid) = f.uid
+                && !of_mail.contains(&ImapFlag::Deleted)
+            {
+                flags.insert(uid, of_mail);
+            }
+        }
+        known.retain(|uid, m| flags.remove(uid).map(|f| mark_facts(m, f.into_iter())).is_some());
+        let mut new: Vec<u32> = flags.into_keys().collect();
+        new.sort_unstable();
+        for part in new.chunks(500) {
+            known.extend(self.facts("INBOX", part).await?.into_iter().map(|m| (m.uid, m)));
+        }
+        let mut mails: Vec<Facts> = known.into_values().collect();
+        mails.sort_by_key(|m| m.uid);
+        let result = self.apply("INBOX", &mut mails, &rules).await?;
+        self.known = Some((validity, mails.into_iter().filter(|m| !result.gone.contains(&m.uid)).map(|m| (m.uid, m)).collect()));
+        if result.is_empty() {
+            return Ok(());
+        }
+        self.sorted(result, false).await?;
         self.refresh("INBOX").await
     }
 
+    /// The copy in the Sent folder can take a moment, Gmail makes it by itself.
+    async fn after_sending(&mut self, id: String, tries: u32) {
+        let rules = self.rules(|w| w.sent);
+        if rules.is_empty() || id.contains(['"', '\\']) {
+            return;
+        }
+        let run = async {
+            let Some(sent) = self.special(Kind::Sent).await? else { return Ok(true) };
+            self.reselect(&sent).await?;
+            let s = self.session().await?;
+            let uids: Vec<u32> = within(NORMAL, s.uid_search(format!("HEADER Message-ID \"{id}\""))).await?.into_iter().collect();
+            if uids.is_empty() {
+                return Ok(false);
+            }
+            let mut mails = self.facts(&sent, &uids).await?;
+            let result = self.apply(&sent, &mut mails, &rules).await?;
+            self.sorted(result, false).await?;
+            anyhow::Ok(true)
+        };
+        match run.await {
+            Ok(true) => {}
+            Ok(false) if tries < 4 => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = tx.send(Job::AfterSending { id, tries: tries + 1 });
+                });
+            }
+            Ok(false) => self.emit(Event::Log("The copy of a sent message was not found, no filter was applied to it".into())),
+            Err(e) => {
+                if !harmless(&e) {
+                    (self.session, self.selected) = (None, None);
+                }
+                self.emit(Event::Failed(format!("The filters for sent mail failed: {e:#}")));
+            }
+        }
+    }
+
     /// Reports what the filters did and brings the other folders up to date.
-    async fn sorted(&mut self, to: Vec<(String, usize)>, asked: bool) -> Result<()> {
-        let touched = !to.is_empty();
-        self.emit(Event::Sorted { to, asked });
+    async fn sorted(&mut self, done: Outcome, asked: bool) -> Result<()> {
+        let touched = !done.is_empty();
+        if touched || asked {
+            self.emit(Event::Sorted { moved: done.moved, kept: done.kept.len(), asked });
+        }
         if touched {
             self.counts().await?;
             if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
@@ -668,68 +798,158 @@ impl Worker {
         Ok(())
     }
 
-    /// The active filters of this account, in their order.
-    fn rules(&self) -> Vec<Filter> {
+    /// The filters of this account that are on and run at this moment, in their order.
+    fn rules(&self, moment: impl Fn(&When) -> bool) -> Vec<Filter> {
         let all = self.filters.lock().unwrap_or_else(|e| e.into_inner());
-        all.iter().filter(|f| f.serves(&self.account.id)).cloned().collect()
+        let mine = all.get(&self.account.id).into_iter().flatten();
+        mine.filter(|f| f.on && moment(&f.when) && f.problem().is_none()).cloned().collect()
     }
 
-    /// Gives each of these inbox messages to the first filter that fits. The answer says how
-    /// many went where.
-    async fn sort(&mut self, mut uids: Vec<u32>) -> Result<Vec<(String, usize)>> {
-        let rules = self.rules();
-        let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-        uids.sort_unstable();
-        if rules.is_empty() {
-            uids.clear();
+    /// Loads what the filters look at, without the text of the messages.
+    async fn facts(&mut self, path: &str, uids: &[u32]) -> Result<Vec<Facts>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
         }
-        self.select("INBOX").await?;
-        for part in uids.chunks(500) {
-            for m in self.fetch(join(part), true).await? {
-                if let Some(n) = rules.iter().position(|f| f.fits(&m)) {
-                    groups.entry(n).or_default().push(m.uid);
+        let s = self.select(path).await?;
+        let found = within(LONG, async {
+            s.uid_fetch(join(uids), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?.try_collect::<Vec<_>>().await
+        })
+        .await?;
+        let mut mails: Vec<Facts> = found
+            .iter()
+            .filter_map(|f| {
+                let mut m = mime::facts(f.header()?, f.uid?);
+                m.size = f.size.unwrap_or(0);
+                if m.date == 0 {
+                    m.date = f.internal_date().map_or(0, |d| d.timestamp());
+                }
+                mark_facts(&mut m, f.flags());
+                Some(m)
+            })
+            .collect();
+        mails.sort_by_key(|m| m.uid);
+        Ok(mails)
+    }
+
+    async fn whole(&mut self, path: &str, uid: u32, what: &str) -> Result<Vec<u8>> {
+        let s = self.select(path).await?;
+        let found = within(LONG, async { s.uid_fetch(uid.to_string(), what).await?.try_collect::<Vec<_>>().await }).await?;
+        Ok(found.iter().find_map(|f| f.body()).unwrap_or_default().to_vec())
+    }
+
+    /// Sends messages of one folder through the filters, one filter after the other.
+    async fn apply(&mut self, path: &str, mails: &mut [Facts], rules: &[Filter]) -> Result<Outcome> {
+        let now = chrono::Utc::now().timestamp();
+        let mut result = Outcome::default();
+        let mut finished: HashSet<u32> = HashSet::new();
+        for f in rules {
+            let mut hits = Vec::new();
+            for m in mails.iter_mut().filter(|m| !finished.contains(&m.uid)) {
+                let mut fits = f.fits(m, now);
+                if fits.is_none() {
+                    // The beginning is enough: what follows are attachments.
+                    let raw = self.whole(path, m.uid, "(UID BODY.PEEK[]<0.524288>)").await?;
+                    m.body = Some(mime::searchable(&raw));
+                    fits = f.fits(m, now);
+                }
+                if fits == Some(true) && f.changes(m) {
+                    hits.push(m.uid);
                 }
             }
-        }
-        let mut to: Vec<(String, usize)> = Vec::new();
-        for (n, uids) in groups {
-            for part in uids.chunks(500) {
-                match self.obey(&rules[n], part).await {
-                    Ok(label) => match to.iter_mut().find(|(l, _)| *l == label) {
-                        Some((_, count)) => *count += part.len(),
-                        None => to.push((label, part.len())),
-                    },
+            for part in hits.chunks(500) {
+                let to = match self.obey(path, f, part).await {
+                    Ok(to) => to,
                     // The server said no, for example because the folder is gone. The mail stays
-                    // in the inbox and the other filters still work.
+                    // where it is and the other filters still work.
                     Err(e) if harmless(&e) => {
-                        self.emit(Event::Failed(format!("A filter could not {}: {e:#}", rules[n].action())));
+                        let text = format!("The filter “{}” failed: {e:#}", f.name);
+                        self.emit(Event::Log(text.clone()));
+                        self.emit(Event::Failed(text));
+                        continue;
                     }
                     Err(e) => return Err(e),
+                };
+                let what = f.actions.iter().map(Action::done).collect::<Vec<_>>().join(", ");
+                for m in mails.iter_mut().filter(|m| part.contains(&m.uid)) {
+                    for a in &f.actions {
+                        match a {
+                            Action::Read => m.seen = true,
+                            Action::Unread => m.seen = false,
+                            Action::Star => m.flagged = true,
+                            _ => {}
+                        }
+                    }
+                    let from = m.from.first().map_or("", |a| a.short());
+                    self.emit(Event::Log(format!("{}: “{}” from {from}, filter “{}”: {what}", self.account.email, m.subject, f.name)));
+                }
+                if let Some(label) = to {
+                    result.kept.retain(|u| !part.contains(u));
+                    result.gone.extend(part);
+                    finished.extend(part);
+                    result.count(label, part.len());
+                } else {
+                    result.kept.extend(part);
+                }
+                if f.actions.contains(&Action::Stop) {
+                    finished.extend(part);
                 }
             }
         }
-        Ok(to)
+        Ok(result)
     }
 
-    /// Does what a filter says. The answer is the name of the folder.
-    async fn obey(&mut self, f: &Filter, uids: &[u32]) -> Result<String> {
-        let to = match &f.to {
-            To::Inbox => "INBOX".to_string(),
-            To::Trash => self.special(Kind::Trash).await?.context("this account has no Trash folder")?,
-            To::Junk => self.special(Kind::Junk).await?.context("this account has no Spam folder")?,
-            To::Archive => self.archive().await?,
-            To::Folder(p) => p.clone(),
+    /// Does what a filter says. The answer is the folder the messages went to. Marks come first
+    /// and the move last, whatever the order in the filter, or there would be nothing to mark.
+    async fn obey(&mut self, path: &str, f: &Filter, uids: &[u32]) -> Result<Option<String>> {
+        let mut to = None;
+        for a in &f.actions {
+            match a {
+                Action::Read => self.store(path, uids, "+FLAGS.SILENT (\\Seen)").await?,
+                Action::Unread => self.store(path, uids, "-FLAGS.SILENT (\\Seen)").await?,
+                Action::Star => self.store(path, uids, "+FLAGS.SILENT (\\Flagged)").await?,
+                Action::Copy(p) => {
+                    let s = self.select(path).await?;
+                    within(LONG, s.uid_copy(join(uids), p)).await.with_context(|| format!("copying to {}", utf7::decode(p)))?;
+                }
+                Action::Forward(address) => {
+                    for uid in uids {
+                        if self.forwarded.insert((f.name.clone(), *uid))
+                            && let Err(e) = self.forward(path, *uid, address).await
+                        {
+                            self.forwarded.remove(&(f.name.clone(), *uid));
+                            return Err(e);
+                        }
+                    }
+                }
+                Action::Move(p) => to = Some(p.clone()),
+                Action::Delete => to = Some(self.special(Kind::Trash).await?.context("this account has no Trash folder")?),
+                Action::Stop => {}
+            }
+        }
+        let Some(to) = to.filter(|t| t != path) else { return Ok(None) };
+        self.transfer(path, uids, &to).await.with_context(|| format!("moving to {}", utf7::decode(&to)))?;
+        Ok(Some(self.folders.iter().find(|f| f.path == to).map_or_else(|| utf7::decode(&to), |f| f.label.clone())))
+    }
+
+    async fn forward(&mut self, path: &str, uid: u32, to: &str) -> Result<()> {
+        const MARK: &str = "X-Kinglet-Forwarded";
+        let raw = self.whole(path, uid, "(UID BODY.PEEK[])").await?;
+        // Two mailboxes that forward to each other would never stop.
+        if mime::facts(&raw, uid).headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(MARK)) {
+            self.emit(Event::Log(format!("{}: a message that a filter had forwarded was not forwarded again", self.account.email)));
+            return Ok(());
+        }
+        let mail = Outgoing { to: to.into(), ..crate::app::forwarded(&mime::parse(&raw), &raw) };
+        let send = async {
+            let mut message = smtp::build(&self.account, &mail, false)?;
+            let name = lettre::message::header::HeaderName::new_from_ascii(MARK.into())?;
+            message.headers_mut().insert_raw(lettre::message::header::HeaderValue::new(name, "yes".into()));
+            smtp::send(&self.account, &smtp_password(&self.account, &self.password), message).await
         };
-        if f.star {
-            self.store("INBOX", uids, "+FLAGS.SILENT (\\Flagged)").await?;
-        }
-        if f.read {
-            self.store("INBOX", uids, "+FLAGS.SILENT (\\Seen)").await?;
-        }
-        if to != "INBOX" {
-            self.transfer("INBOX", uids, &to).await?;
-        }
-        Ok(self.folders.iter().find(|f| f.path == to).map_or_else(|| utf7::decode(&to), |f| f.label.clone()))
+        // As plain text: a problem of the outgoing server says nothing about this connection.
+        send.await.map_err(|e| anyhow!("forwarding to {to}: {e:#}"))?;
+        let _ = self.store(path, &[uid], "+FLAGS.SILENT ($Forwarded)").await;
+        Ok(())
     }
 
     async fn update(&mut self, open: &mut Open, known: bool, exists: u32) -> Result<Vec<Envelope>> {
@@ -937,6 +1157,11 @@ impl Worker {
             note = note.or(Some(format!("The message was sent, but its draft is still there: {e:#}")));
         }
         self.emit(Event::Done { ticket, note });
+        if !self.rules(|w| w.sent).is_empty()
+            && let Some(id) = mime::parse(&raw).message_id
+        {
+            self.after_sending(id, 0).await;
+        }
     }
 
     async fn save_draft(&mut self, mail: &Outgoing) -> Result<Option<String>> {
@@ -975,6 +1200,50 @@ pub async fn test(account: &Account, password: &str) -> Result<()> {
     let (mut s, _) = connect(account, password).await?;
     let _ = timeout(SHORT, s.logout()).await;
     smtp::test(account, &smtp_password(account, password)).await
+}
+
+/// What the filters did.
+#[derive(Default)]
+struct Outcome {
+    /// Messages that left the folder.
+    gone: HashSet<u32>,
+    /// Messages that were changed and stayed.
+    kept: HashSet<u32>,
+    moved: Vec<(String, usize)>,
+}
+
+impl Outcome {
+    fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.kept.is_empty()
+    }
+
+    fn count(&mut self, label: String, n: usize) {
+        match self.moved.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, count)) => *count += n,
+            None => self.moved.push((label, n)),
+        }
+    }
+
+    fn add(&mut self, other: Outcome) {
+        self.gone.extend(other.gone);
+        self.kept.extend(other.kept);
+        for (label, n) in other.moved {
+            self.count(label, n);
+        }
+    }
+}
+
+fn mark_facts<'a>(m: &mut Facts, flags: impl Iterator<Item = ImapFlag<'a>>) {
+    (m.seen, m.flagged, m.answered, m.forwarded) = (false, false, false, false);
+    for f in flags {
+        match f {
+            ImapFlag::Seen => m.seen = true,
+            ImapFlag::Flagged => m.flagged = true,
+            ImapFlag::Answered => m.answered = true,
+            ImapFlag::Custom(c) if c.eq_ignore_ascii_case("$Forwarded") => m.forwarded = true,
+            _ => {}
+        }
+    }
 }
 
 fn join(uids: &[u32]) -> String {

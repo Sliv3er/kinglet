@@ -1,7 +1,8 @@
 //! Tests of the engine against the mail server in `devserver`. They need its Python
 //! environment and free ports, so they only run on request: cargo test live -- --ignored
 
-use crate::filters::{Filter, To};
+use crate::filters::tests::{filter, term};
+use crate::filters::{Action, Field, Filter, Lists, Matching, Op, When};
 use crate::imap::{Emit, Engine};
 use crate::model::*;
 use std::io::{BufRead, BufReader};
@@ -76,10 +77,10 @@ struct Box_ {
 
 impl Box_ {
     fn open(rt: &tokio::runtime::Runtime, account: Account, password: &str) -> Box_ {
-        Box_::filtered(rt, account, password, Vec::new())
+        Box_::filtered(rt, account, password, Lists::new())
     }
 
-    fn filtered(rt: &tokio::runtime::Runtime, account: Account, password: &str, filters: Vec<Filter>) -> Box_ {
+    fn filtered(rt: &tokio::runtime::Runtime, account: Account, password: &str, filters: Lists) -> Box_ {
         let (tx, events) = channel();
         let tx = Mutex::new(tx);
         let emit: Emit = Arc::new(move |e| drop(tx.lock().unwrap().send(e)));
@@ -190,15 +191,30 @@ fn live_mailbox() {
 fn live_filters() {
     let _server = TestServer::start();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let on = Filter { on: true, ..Default::default() };
-    let filters = vec![
-        Filter { subject: "promo, soldes".into(), read: true, ..on.clone() },
-        Filter { account: Some("nour".into()), subject: "ordinary".into(), ..on.clone() },
-        Filter { subject: "lost".into(), to: To::Folder("Nowhere".into()), ..on.clone() },
-        Filter { from: "mehdi".into(), to: To::Folder("Work".into()), ..on.clone() },
-        Filter { subject: "keep".into(), to: To::Inbox, star: true, ..on.clone() },
+    let subject = |v: &str| vec![term(Field::Subject, Op::Contains, v)];
+    let to = |p: &str| Action::Move(p.into());
+    let only = |mut f: Filter, when: When| {
+        f.when = when;
+        f
+    };
+    let mine = vec![
+        filter("promo", vec![term(Field::Subject, Op::Contains, "promo"), term(Field::Subject, Op::Contains, "soldes")], vec![Action::Delete, Action::Read]),
+        filter("lost", subject("lost"), vec![to("Nowhere")]),
+        filter("mehdi", vec![term(Field::From, Op::Contains, "mehdi")], vec![to("Work")]),
+        // Two filters work on the same message, a third one is stopped.
+        filter("keep", subject("keep"), vec![Action::Star, Action::Copy("Work".into())]),
+        filter("keep too", subject("keep"), vec![Action::Read, Action::Stop]),
+        filter("keep not", subject("keep"), vec![Action::Delete]),
+        filter("body", vec![term(Field::Body, Op::Contains, "just ARRIVED"), term(Field::Subject, Op::Is, "secret")], vec![Action::Forward("nour@example.test".into()), to("Work/Invoices")]),
+        only(filter("archive", subject("file me"), vec![to("Work/Invoices")]), When { archiving: true, ..Default::default() }),
+        only(filter("sent", subject("sent on"), vec![Action::Star]), When { sent: true, ..Default::default() }),
+        only(filter("old", vec![term(Field::Age, Op::Less, "1"), term(Field::Subject, Op::Is, "later")], vec![Action::Delete]), When { periodic: true, ..Default::default() }),
     ];
-    let open = || Box_::filtered(&rt, account("sara", 1143), "demopass", filters.clone());
+    let mut mine = mine;
+    mine[0].matching = Matching::Any;
+    let theirs = vec![filter("not mine", subject("ordinary"), vec![Action::Delete])];
+    let lists = Lists::from([("sara".to_string(), mine.clone()), ("nour".to_string(), theirs)]);
+    let open = || Box_::filtered(&rt, account("sara", 1143), "demopass", lists.clone());
     let subjects = |l: &[Envelope]| l.iter().map(|m| m.subject.clone()).collect::<Vec<_>>();
     // Everything that happens until the message with this subject is announced. Filtered mail
     // must never be in the inbox list nor announced on the way.
@@ -209,8 +225,8 @@ fn live_filters() {
                 assert!(!subjects(mails).iter().any(|s| s.contains(never)), "{never} was shown");
                 None
             }
-            Event::Sorted { to, asked: false } => {
-                sorted.extend(to.clone());
+            Event::Sorted { moved, asked: false, .. } => {
+                sorted.extend(moved.clone());
                 None
             }
             Event::Arrived(m) => {
@@ -221,6 +237,13 @@ fn live_filters() {
         });
         sorted
     };
+    let sorted = |b: &Box_, what: &str, on_request: bool| {
+        b.wait(what, |e| match e {
+            Event::Sorted { moved, kept, asked } if *asked == on_request => Some((moved.clone(), *kept)),
+            _ => None,
+        })
+    };
+    let has = |b: &Box_, path: &str, subject: &str| b.refresh(path).iter().find(|m| m.subject == subject).cloned();
 
     // Mail from before the filters is left alone.
     let sara = open();
@@ -230,25 +253,69 @@ fn live_filters() {
     let trash = sara.refresh("Trash").len();
     std::thread::sleep(Duration::from_secs(1));
 
-    // Live mail: one is filtered, one is not.
+    // Live mail: one is filtered, one is not. The filter of the other account does not count.
     deliver("PROMO: half price");
     deliver("An ordinary message");
     assert_eq!(until(&sara, "An ordinary message", "PROMO"), [("Trash".to_string(), 1)]);
-    let bin = sara.refresh("Trash");
-    assert_eq!(bin.len(), trash + 1);
-    assert!(bin.iter().any(|m| m.subject == "PROMO: half price" && m.seen), "in the Trash, marked as read");
+    assert_eq!(sara.refresh("Trash").len(), trash + 1);
+    assert!(has(&sara, "Trash", "PROMO: half price").unwrap().seen, "in the Trash, marked as read");
 
-    // A filter that only marks, and one whose folder does not exist: the mail stays.
+    // Filters that mark and copy, one after the other, until one says stop.
     deliver("Please keep this");
-    until(&sara, "Please keep this", "PROMO");
-    assert!(sara.refresh("INBOX").iter().any(|m| m.subject == "Please keep this" && m.flagged));
+    sorted(&sara, "marked", false);
+    let kept = has(&sara, "INBOX", "Please keep this").expect("still in the inbox");
+    assert!(kept.flagged && kept.seen);
+    assert!(has(&sara, "Work", "Please keep this").is_some(), "copied");
+    // A filter whose folder does not exist: the mail stays.
     deliver("A lost message");
     let error = sara.wait("missing folder", |e| match e {
         Event::Failed(t) => Some(t.clone()),
         _ => None,
     });
-    assert!(error.starts_with("A filter could not move to Nowhere"), "{error}");
+    assert!(error.starts_with("The filter “lost” failed: moving to Nowhere"), "{error}");
     until(&sara, "A lost message", "PROMO");
+
+    // The text of the message decides. It is forwarded and moved.
+    let nour = Box_::open(&rt, account("nour", 1144), "demopass");
+    nour.list("INBOX");
+    deliver("secret");
+    assert_eq!(sorted(&sara, "forwarded", false), (vec![("Invoices".to_string(), 1)], 0));
+    nour.wait("the forwarded message", |e| match e {
+        Event::Arrived(m) => subjects(m).contains(&"Fwd: secret".to_string()).then_some(()),
+        _ => None,
+    });
+    let logged = std::cell::Cell::new(false);
+    deliver("file me");
+    until(&sara, "file me", "secret");
+
+    // Archiving goes through its own filters.
+    let uid = has(&sara, "INBOX", "file me").unwrap().uid;
+    sara.engine.send(Cmd::Archive { path: "INBOX".into(), uids: vec![uid] });
+    sara.wait("the log", |e| match e {
+        Event::Log(t) => {
+            logged.set(t.contains("“file me”") && t.ends_with("filter “archive”: moved to Work/Invoices"));
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(logged.get());
+    assert!(has(&sara, "Work/Invoices", "file me").is_some());
+
+    // After sending, on the copy in the Sent folder.
+    let mail = Outgoing { to: "nour@example.test".into(), subject: "sent on time".into(), body: "x".into(), ..Default::default() };
+    sara.engine.send(Cmd::Send { ticket: 9, mail: Box::new(mail) });
+    assert_eq!(sorted(&sara, "after sending", false), (vec![], 1));
+    assert!(has(&sara, "Sent", "sent on time").unwrap().flagged);
+
+    // Periodically: twice, the second time from what is already known.
+    deliver("later");
+    until(&sara, "later", "secret");
+    sara.engine.send(Cmd::Periodic);
+    assert_eq!(sorted(&sara, "periodic", false), (vec![("Trash".to_string(), 1)], 0));
+    deliver("later");
+    until(&sara, "later", "secret");
+    sara.engine.send(Cmd::Periodic);
+    assert_eq!(sorted(&sara, "periodic again", false), (vec![("Trash".to_string(), 1)], 0));
     drop(sara);
 
     // Mail that came while the program was closed.
@@ -259,22 +326,25 @@ fn live_filters() {
             assert!(!subjects(mails).iter().any(|s| s.starts_with("Soldes")), "shown at the start");
             None
         }
-        Event::Sorted { to, asked: false } => Some(to.clone()),
+        Event::Sorted { moved, asked: false, .. } => Some(moved.clone()),
         _ => None,
     });
     assert_eq!(done, [("Trash".to_string(), 1)]);
     assert!(sara.refresh("Trash").iter().any(|m| m.subject.starts_with("Soldes")));
 
-    // On request, the filters go through the whole inbox, not only the page on screen.
-    sara.engine.send(Cmd::RunFilters);
-    sara.wait("the lost message again", |e| matches!(e, Event::Failed(_)).then_some(()));
-    let done = sara.wait("run on the inbox", |e| match e {
-        Event::Sorted { to, asked: true } => Some(to.clone()),
-        _ => None,
-    });
-    assert_eq!((done[0].0.as_str(), &done[1]), ("Work", &("Inbox".to_string(), 1)));
-    assert!(done[0].1 > old, "{done:?}");
-    assert_eq!(sara.refresh("Work").len(), done[0].1);
+    // On request, the filters go through the whole folder, not only the page on screen.
+    let before = sara.refresh("Work").len();
+    sara.engine.send(Cmd::RunFilters { path: "INBOX".into(), uids: None, filters: vec![mine[2].clone()] });
+    let (moved, kept) = sorted(&sara, "run on the inbox", true);
+    assert_eq!((moved.len(), moved[0].0.as_str(), kept), (1, "Work", 0));
+    assert!(moved[0].1 > old, "{moved:?}");
+    assert_eq!(sara.refresh("Work").len(), before + moved[0].1);
+    // Only on chosen messages.
+    let uid = sara.refresh("Work")[0].uid;
+    let star = filter("star", vec![term(Field::Size, Op::Less, "9999")], vec![Action::Star]);
+    sara.engine.send(Cmd::RunFilters { path: "Work".into(), uids: Some(vec![uid]), filters: vec![star] });
+    let result = sorted(&sara, "run on a message", true);
+    assert!(result == (vec![], 1) || result == (vec![], 0), "{result:?}");
 }
 
 #[test]
@@ -374,9 +444,15 @@ fn live_wrong_password_and_lost_server() {
 #[ignore]
 fn live_internet() {
     let _ = crate::imap::crypto().install_default();
+    let start = Instant::now();
     let gmail = crate::autoconfig::lookup("someone@gmail.com").unwrap();
-    assert!(gmail.known);
+    assert!(gmail.known && start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     assert_eq!(gmail.imap, Server::new("imap.gmail.com", 993, Security::Tls));
     let guess = crate::autoconfig::lookup("someone@example.test").unwrap();
     assert!(!guess.known);
+    // A domain of its own whose mail is at Google, known from its mail records only.
+    let hosted = crate::autoconfig::lookup("someone@anthropic.com").unwrap();
+    assert!(hosted.known);
+    assert_eq!((hosted.imap.host.as_str(), hosted.user.as_str()), ("imap.gmail.com", "someone@anthropic.com"));
+    assert!(crate::autoconfig::lookup("someone@outlook.com").unwrap().web_only);
 }

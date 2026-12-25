@@ -31,6 +31,14 @@ impl Rich {
     pub fn plain(&self) -> String {
         self.blocks.iter().map(|b| b.plain.as_str()).collect::<Vec<_>>().join("\n")
     }
+
+    /// The site a link pretends to open. A browser spells addresses in its own way, so the site
+    /// decides and not the whole address.
+    pub fn misleads(&self, url: &str) -> Option<String> {
+        let site = host(url)?.to_lowercase();
+        let same = |u: &str| host(u).is_some_and(|h| h.to_lowercase() == site);
+        self.misleading.iter().find(|(u, _)| same(u)).map(|(_, shown)| shown.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -315,7 +323,8 @@ fn merged(w: &Walker, s: &Style) -> bool {
     w.lines.last().and_then(|l| l.spans.last()).is_some_and(|(_, last)| last == s)
 }
 
-fn allowed(url: &str) -> bool {
+/// The only links that may leave the program.
+pub fn allowed(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")
 }

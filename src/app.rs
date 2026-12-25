@@ -16,6 +16,7 @@ use std::sync::Arc;
 slint::include_modules!();
 
 mod filtering;
+mod htmlview;
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -111,6 +112,7 @@ pub struct App {
     filters: filters::Shared,
     editor: RefCell<filtering::Editor>,
     about: RefCell<Option<AboutWindow>>,
+    html: RefCell<Option<htmlview::HtmlView>>,
 }
 
 impl App {
@@ -129,6 +131,7 @@ impl App {
             filters: Default::default(),
             editor: Default::default(),
             about: Default::default(),
+            html: Default::default(),
         });
         APP.with(|a| *a.borrow_mut() = Some(app.clone()));
         app.connect();
@@ -164,9 +167,19 @@ impl App {
             }
             CloseRequestResponse::HideWindow
         });
-        on!(on_act, |app, what| app.act(&what));
-        on!(on_open_folder, |app, i| app.open_row(i as usize));
-        on!(on_pick, |app, i, ctrl, shift| app.pick(i as usize, ctrl, shift));
+        on!(on_act, |app, what| {
+            app.leave_page();
+            app.act(&what);
+        });
+        on!(on_open_folder, |app, i| {
+            app.leave_page();
+            app.open_row(i as usize);
+        });
+        on!(on_pick, |app, i, ctrl, shift| {
+            app.leave_page();
+            app.pick(i as usize, ctrl, shift);
+        });
+        on!(on_html_moved, |app| app.place_html());
         on!(on_menu_for, |app, i| app.menu_for(i as usize));
         on!(on_star, |app, i| app.star(i as usize));
         on!(on_step, |app, by, extend| app.step(by, extend));
@@ -181,6 +194,7 @@ impl App {
         on!(on_account_remove, |app, i| app.account_remove(i));
         on!(on_answer, |app, i| {
             app.ui.set_ask_buttons(ModelRc::default());
+            app.place_html();
             let answer = app.ask.borrow_mut().take();
             if let Some(f) = answer {
                 f(&app, i);
@@ -193,6 +207,8 @@ impl App {
         self.ui.set_ask_title(title.into());
         self.ui.set_ask_text(text.into());
         self.ui.set_ask_buttons(strings(buttons.iter()));
+        self.leave_page();
+        self.place_html();
     }
 
     fn status(&self, text: &str, error: bool) {
@@ -204,9 +220,10 @@ impl App {
 
     /// Opens every saved account.
     pub fn start(self: &Rc<Self>) {
-        let filters = self.load_filters();
         match config::load() {
             Ok(accounts) => {
+                let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+                let filters = self.load_filters(&ids);
                 for a in accounts {
                     match config::password(&a.id) {
                         Ok(p) => self.open_account(a, p),
@@ -218,14 +235,14 @@ impl App {
                         }
                     }
                 }
+                if let Err(e) = filters {
+                    self.status(&format!("{e:#}. No mail is filtered"), true);
+                }
             }
             Err(e) => {
                 self.status(&format!("{e:#}"), true);
                 return;
             }
-        }
-        if let Err(e) = filters {
-            self.status(&format!("{e:#}. No mail is filtered"), true);
         }
         if self.st.borrow().accounts.is_empty() {
             self.edit_account(None);
@@ -424,6 +441,10 @@ impl App {
                 w.set_note("".into());
                 let Some(f) = found else { return w.set_error("Enter a complete address, like name@example.com".into()) };
                 fill_servers(&w, &f.user, &f.imap, &f.smtp);
+                if f.web_only {
+                    let host = f.imap.host;
+                    return w.set_error(format!("{host} only accepts a sign-in through its web page, which Kinglet does not support yet").into());
+                }
                 if f.known {
                     app.account_check();
                 } else {
@@ -572,9 +593,13 @@ impl App {
                     });
                 }
             }
-            Event::Sorted { to, asked } => {
+            Event::Sorted { moved, kept, asked } => {
                 drop(st);
-                self.sorted(to, asked);
+                self.sorted(moved, kept, asked);
+            }
+            Event::Log(line) => {
+                drop(st);
+                self.log(&line);
             }
             Event::Done { ticket, note } => {
                 let composer = st.composers.remove(&ticket);
@@ -1044,8 +1069,11 @@ impl App {
             "add-account" => self.edit_account(None),
             "filters" => drop(self.show_filters()),
             "filter-message" => self.filter_from_message(),
-            "run-filters" => self.run_filters(),
+            "run-filters" => self.run_filters(false),
+            "run-filters-selected" => self.run_filters(true),
+            "filter-log" => self.show_log(),
             "about" => self.show_about(),
+            "html" => self.toggle_html(),
             "quit" => {
                 // The close handler of each composer asks about unsaved text first.
                 let composers: Vec<_> = self.st.borrow().composers.values().cloned().collect();
@@ -1220,6 +1248,7 @@ impl App {
             let key = st.current.clone().filter(|_| st.selected.len() == 1);
             let Some(key) = key else {
                 drop(st);
+                self.leave_html(None);
                 self.st.borrow_mut().shown = None;
                 self.ui.set_message_shown(false);
                 self.show_actions();
@@ -1227,6 +1256,7 @@ impl App {
             };
             if st.shown.as_ref().is_some_and(|s| s.key == key) {
                 drop(st);
+                self.place_html();
                 self.ui.set_message_shown(true);
                 self.show_actions();
                 return;
@@ -1243,6 +1273,7 @@ impl App {
             (key, raw, seen, draft)
         };
         let Some(raw) = raw else {
+            self.leave_html(None);
             self.st.borrow_mut().shown = None;
             self.ui.set_message_shown(false);
             self.show_actions();
@@ -1276,6 +1307,8 @@ impl App {
         ui.set_cc(people(&mail.cc).into());
         ui.set_date(long_date(mail.date).into());
         ui.set_draft(draft);
+        ui.set_has_html(mail.html.is_some());
+        self.close_html();
         ui.set_blocks(ModelRc::new(VecModel::from(blocks)));
         ui.set_files(ModelRc::new(VecModel::from(files)));
         ui.invoke_reader_to_top();
@@ -1296,7 +1329,7 @@ impl App {
             return self.compose(from_mailto(url), None, false);
         }
         let real = richtext::host(url).unwrap_or(url).to_string();
-        let shown = self.st.borrow().shown.as_ref().and_then(|s| s.rich.misleading.get(url).cloned());
+        let shown = self.st.borrow().shown.as_ref().and_then(|s| s.rich.misleads(url));
         let Some(shown) = shown else {
             return self.open_link(url);
         };
@@ -1371,14 +1404,7 @@ impl App {
         let (mail, origin) = {
             let st = self.st.borrow();
             let Some(s) = &st.shown else { return };
-            let m = &s.mail;
-            let mut body = format!("\n\n-------- Forwarded message --------\nSubject: {}\nDate: {}\nFrom: {}\nTo: {}\n", m.subject, long_date(m.date), people_full(&m.from), people_full(&m.to));
-            if !m.cc.is_empty() {
-                body += &format!("Cc: {}\n", people_full(&m.cc));
-            }
-            body += "\n";
-            body += &body_text(m, &s.rich);
-            let out = Outgoing { subject: prefixed("Fwd:", &m.subject), body, files: all_files(m, &s.raw), ..Default::default() };
+            let out = forwarded(&s.mail, &s.raw);
             (out, s.key.account.clone())
         };
         self.compose(mail, Some(origin), false);
@@ -1679,6 +1705,18 @@ fn body_text(mail: &Mail, rich: &Rich) -> String {
         out.push(String::new());
     }
     out.join("\n").replace('\u{a0}', " ").trim_end().to_string()
+}
+
+/// A message as it is passed on to someone else.
+pub fn forwarded(m: &Mail, raw: &[u8]) -> Outgoing {
+    let rich = m.html.as_deref().map_or_else(|| richtext::from_text(&m.text), richtext::from_html);
+    let mut body = format!("\n\n-------- Forwarded message --------\nSubject: {}\nDate: {}\nFrom: {}\nTo: {}\n", m.subject, long_date(m.date), people_full(&m.from), people_full(&m.to));
+    if !m.cc.is_empty() {
+        body += &format!("Cc: {}\n", people_full(&m.cc));
+    }
+    body += "\n";
+    body += &body_text(m, &rich);
+    Outgoing { subject: prefixed("Fwd:", &m.subject), body, files: all_files(m, raw), ..Default::default() }
 }
 
 fn prefixed(prefix: &str, subject: &str) -> String {

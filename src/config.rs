@@ -1,6 +1,6 @@
 //! Accounts live in `accounts.json`. Passwords live in Windows Credential Manager, never in the file.
 
-use crate::filters::Filter;
+use crate::filters::{self, Lists};
 use crate::model::Account;
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -24,11 +24,16 @@ pub fn save(accounts: &[Account]) -> Result<()> {
     write("accounts.json", accounts)
 }
 
-pub fn load_filters() -> Result<Vec<Filter>> {
-    read("filters.json")
+/// Version 0.1.0 kept one list for all accounts, which `accounts` turns into one for each.
+pub fn load_filters(accounts: &[String]) -> Result<Lists> {
+    match read::<serde_json::Value>("filters.json")? {
+        serde_json::Value::Null => Ok(Lists::new()),
+        old @ serde_json::Value::Array(_) => Ok(filters::from_old(serde_json::from_value(old)?, accounts)),
+        new => serde_json::from_value(new).context("filters.json cannot be read"),
+    }
 }
 
-pub fn save_filters(filters: &[Filter]) -> Result<()> {
+pub fn save_filters(filters: &Lists) -> Result<()> {
     write("filters.json", filters)
 }
 

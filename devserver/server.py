@@ -6,6 +6,9 @@
 
 Every login uses the password "demopass". Everything lives in memory.
 """
+import math
+import struct
+import zlib
 import asyncio, email.utils, imaplib, os, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -60,20 +63,38 @@ def message(frm, to, subject, text, html=None, files=(), when=None, extra=()):
     m.set_content(text)
     if html:
         m.add_alternative(html, subtype="html")
+        if "cid:logo@" in html:
+            m.get_payload()[1].add_related(logo(), "image", "png", cid="<logo@example.test>")
     for name, kind, data in files:
         main, sub = kind.split("/")
         m.add_attachment(data, maintype=main, subtype=sub, filename=name)
     return m.as_bytes()
 
 
-INVOICE_HTML = """<html><head><style>.x{color:red}</style></head><body>
-<table width="600"><tr><td><h1>Your invoice for December</h1></td></tr>
+INVOICE_HTML = """<html><head><meta http-equiv="refresh" content="1;url=https://example.test/opened-by-itself">
+<style>h1{font-size:22px;margin:0;color:#ffffff} td{font-family:Georgia,serif;font-size:15px} li{margin:6px 0}</style></head>
+<body style="background:#e9eef2;margin:0;padding:24px"><script>document.body.innerHTML = "a script ran"</script>
+<table width="560" align="center" cellpadding="24" cellspacing="0" style="background:#ffffff">
+<tr><td style="background:#0f5c4a"><img src="cid:logo@example.test" width="48" height="48"><h1>Your invoice for December</h1></td></tr>
 <tr><td><p>Hello Sara,</p><p>The invoice for <b>December 2026</b> is ready. The total is <b>48.900 DT</b>,
 due on <i>10 January 2027</i>.</p>
-<p><a href="https://example.test/invoices/2026-12?user=1&amp;ref=mail_9">Open the invoice</a></p>
+<p><a href="https://example.test/invoices/2026-12?user=1&amp;ref=mail_9" style="background:#e07a1f;color:#ffffff;padding:10px 18px;text-decoration:none">Open the invoice</a></p>
 <ul><li>Fibre 100 Mb/s: 39.900 DT</li><li>Fixed line: 9.000 DT</li></ul>
 <img src="https://tracker.example.test/open.gif?id=42" width="1" height="1">
 <p>Questions? <a href="mailto:help@example.test">help@example.test</a></p></td></tr></table></body></html>"""
+
+
+def logo():
+    """A white ring on orange, 48 x 48, written without a picture library."""
+    rows = b""
+    for y in range(48):
+        rows += b"\0"
+        for x in range(48):
+            ring = 11 < math.hypot(x - 23.5, y - 23.5) < 17
+            rows += bytes((255, 255, 255) if ring else (224, 122, 31))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    head = struct.pack(">IIBBBBB", 48, 48, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def seed():

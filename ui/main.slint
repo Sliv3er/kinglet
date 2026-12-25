@@ -3,7 +3,7 @@ import { Theme, Icons, Label, ToolButton, PlainButton, Ask } from "theme.slint";
 import { FolderRow, MailRow, BlockRow, FileRow, Target } from "types.slint";
 export { ComposeWindow } from "compose.slint";
 export { AccountWindow } from "account.slint";
-export { FiltersWindow } from "filters.slint";
+export { FiltersWindow, RulesWindow, LogWindow } from "filters.slint";
 export { AboutWindow } from "about.slint";
 export { Theme, Palette }
 
@@ -152,7 +152,7 @@ component Mails inherits Rectangle {
                                     title: "Move to";
                                     for t[n] in root.targets: MenuItem { title: t.label; activated => { root.move-to(n); } }
                                 }
-                                MenuItem { title: "Filter messages like this…"; activated => { root.act("filter-message"); } }
+                                MenuItem { title: "Create filter from message…"; activated => { root.act("filter-message"); } }
                                 MenuSeparator { }
                                 MenuItem { title: "Archive"; activated => { root.act("archive"); } }
                                 MenuItem { title: "Delete"; activated => { root.act("delete"); } }
@@ -209,6 +209,36 @@ component Mails inherits Rectangle {
     }
 }
 
+// How the message is shown: its text, or the page the sender designed.
+component Switcher inherits Rectangle {
+    in property <bool> second;
+    callback toggled;
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.pane;
+    accessible-role: switch;
+    accessible-label: "Show the full HTML";
+    accessible-checkable: true;
+    accessible-checked: second;
+    accessible-action-default => { root.toggled(); }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+    HorizontalLayout {
+        padding: 2px;
+        for name[i] in ["Text", "HTML"]: Rectangle {
+            property <bool> on: root.second == (i == 1);
+            border-radius: 3px;
+            background: on ? Theme.page : transparent;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Label { text: name; font-size: 12px; font-weight: on ? 600 : 400; color: on ? Theme.text : Theme.soft; overflow: clip; }
+            }
+        }
+    }
+}
+
 component Reader inherits Rectangle {
     in property <string> subject;
     in property <string> from-name;
@@ -228,6 +258,14 @@ component Reader inherits Rectangle {
     callback copy-all;
     background: Theme.page;
     public function to-top() { view.content-y = 0; }
+    in property <bool> has-html;
+    in property <bool> html-shown;
+    callback toggle-html;
+    // Where the web view goes when the full HTML is shown.
+    out property <length> html-x: view.absolute-position.x;
+    out property <length> html-y: view.absolute-position.y;
+    out property <length> html-width: view.width;
+    out property <length> html-height: view.height;
     // Slint reaches the clipboard through text fields only.
     clip := TextInput { visible: false; width: 0px; height: 0px; }
     public function copy-text(t: string) { clip.text = t; clip.select-all(); clip.copy(); clip.text = ""; }
@@ -244,6 +282,7 @@ component Reader inherits Rectangle {
             HorizontalLayout {
                 spacing: 12px;
                 Text { text: root.subject; font-size: 19px; font-weight: 600; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; }
+                if root.has-html: VerticalLayout { alignment: start; Switcher { second: root.html-shown; toggled => { root.toggle-html(); } } }
                 if root.draft: VerticalLayout { alignment: start; PlainButton { text: "Edit draft"; primary: true; clicked => { root.edit-draft(); } } }
             }
             HorizontalLayout {
@@ -347,6 +386,17 @@ export component MainWindow inherits Window {
     in property <bool> selection-unread;
 
     in property <bool> message-shown;
+    in property <bool> has-html;
+    in property <bool> html-shown;
+    out property <length> html-x: reader.html-x;
+    out property <length> html-y: reader.html-y;
+    out property <length> html-width: reader.html-width;
+    out property <length> html-height: reader.html-height;
+    callback html-moved;
+    changed html-x => { root.html-moved(); }
+    changed html-y => { root.html-moved(); }
+    changed html-width => { root.html-moved(); }
+    changed html-height => { root.html-moved(); }
     in property <string> message-placeholder;
     in property <string> subject;
     in property <string> from-name;
@@ -411,6 +461,8 @@ export component MainWindow inherits Window {
             MenuItem { title: "Reply all"; shortcut: @keys(Control + Shift + R); enabled: root.has-message; activated => { root.act("reply-all"); } }
             MenuItem { title: "Forward"; shortcut: @keys(Control + L); enabled: root.has-message; activated => { root.act("forward"); } }
             MenuSeparator { }
+            MenuItem { title: "Show the full HTML"; shortcut: @keys(Control + H); enabled: root.has-message && root.has-html; checkable: true; checked: root.html-shown; activated => { root.act("html"); } }
+            MenuSeparator { }
             MenuItem { title: "Mark as read or unread"; enabled: root.has-selection; activated => { root.act("unread"); } }
             MenuItem { title: "Add or remove star"; enabled: root.has-selection; activated => { root.act("star"); } }
             Menu {
@@ -424,9 +476,13 @@ export component MainWindow inherits Window {
         }
         Menu {
             title: "Filters";
-            MenuItem { title: "Filters…"; enabled: root.has-account; activated => { root.act("filters"); } }
-            MenuItem { title: "New filter from this message…"; enabled: root.has-message; activated => { root.act("filter-message"); } }
-            MenuItem { title: "Run filters on the inbox now"; enabled: root.has-account; activated => { root.act("run-filters"); } }
+            MenuItem { title: "Message filters…"; enabled: root.has-account; activated => { root.act("filters"); } }
+            MenuItem { title: "Create filter from message…"; enabled: root.has-message; activated => { root.act("filter-message"); } }
+            MenuSeparator { }
+            MenuItem { title: "Run filters on this folder"; enabled: root.has-account; activated => { root.act("run-filters"); } }
+            MenuItem { title: "Run filters on the selected messages"; enabled: root.has-selection; activated => { root.act("run-filters-selected"); } }
+            MenuSeparator { }
+            MenuItem { title: "Filter log"; activated => { root.act("filter-log"); } }
         }
         Menu {
             title: "Accounts";
@@ -516,6 +572,9 @@ export component MainWindow inherits Window {
                 cc: root.cc;
                 date: root.date;
                 draft: root.draft;
+                has-html: root.has-html;
+                html-shown: root.html-shown;
+                toggle-html => { root.act("html"); }
                 blocks: root.blocks;
                 files: root.files;
                 link(u) => { root.link(u); }

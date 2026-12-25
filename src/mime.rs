@@ -1,5 +1,6 @@
 //! Reads messages: header lines for the list, whole messages for the reading pane.
 
+use crate::filters::Facts;
 use crate::model::{Address, Envelope};
 use mail_parser::{AddressList, MessageParser};
 
@@ -33,7 +34,6 @@ pub fn envelope(header: &[u8], uid: u32) -> Envelope {
         uid,
         from: address(m.from()).into_iter().next().unwrap_or_default(),
         to: address(m.to()),
-        cc: address(m.cc()),
         subject: clean(m.subject().unwrap_or_default()),
         date: m.date().map(|d| d.to_timestamp()).unwrap_or(0),
         // The same test as Thunderbird: the structure is only known once the message is loaded.
@@ -41,6 +41,42 @@ pub fn envelope(header: &[u8], uid: u32) -> Envelope {
             c.ctype().eq_ignore_ascii_case("multipart")
                 && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed"))
         }),
+        ..Default::default()
+    }
+}
+
+/// What the filters need from a complete header. The rest comes from the server.
+pub fn facts(header: &[u8], uid: u32) -> Facts {
+    let e = envelope(header, uid);
+    let lines = String::from_utf8_lossy(header).replace("\r\n", "\n").replace("\n ", " ").replace("\n\t", " ");
+    let headers: Vec<(String, String)> = lines
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), clean(v)))
+        .collect();
+    let get = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+    let (number, word) = (get("x-priority"), get("priority") + " " + &get("importance"));
+    // X-Priority counts from 1, the highest.
+    let priority = match number.bytes().next() {
+        Some(n @ b'1'..=b'5') => (b'6' - n) as usize,
+        _ if word.contains("non-urgent") || word.contains("low") => 2,
+        _ if word.contains("urgent") || word.contains("high") => 4,
+        _ => 3,
+    };
+    let Some(m) = MessageParser::default().parse_headers(header) else {
+        return Facts { uid, headers, priority, ..Default::default() };
+    };
+    Facts {
+        uid,
+        from: address(m.from()),
+        to: e.to,
+        cc: address(m.cc()),
+        bcc: address(m.bcc()),
+        subject: e.subject,
+        date: e.date,
+        attachment: e.attachment,
+        priority,
+        headers,
         ..Default::default()
     }
 }
@@ -87,6 +123,11 @@ pub fn parse(raw: &[u8]) -> Mail {
     let attachments = m
         .attachments()
         .enumerate()
+        // A picture that the page shows is not an attachment to the reader.
+        .filter(|(_, p)| {
+            let id = p.content_id().map(|c| format!("cid:{}", c.trim_matches(['<', '>'])));
+            !is_image(p) || !id.is_some_and(|c| html.iter().any(|h| h.contains(&c)))
+        })
         .map(|(index, p)| Attachment { name: file_name(&p, index), size: p.decoded_len(), index })
         .collect();
     let ids = |list: Option<mail_parser::TextList<'_>>| -> Vec<String> {
@@ -109,9 +150,34 @@ pub fn parse(raw: &[u8]) -> Mail {
     }
 }
 
+/// A picture that the HTML of a message shows by its Content-ID.
+pub fn inline_picture(raw: &[u8], id: &str) -> Option<(String, Vec<u8>)> {
+    let m = MessageParser::default().parse(raw)?;
+    let part = m.parts().find(|p| p.content_id().is_some_and(|c| c.trim_matches(['<', '>']) == id))?;
+    let kind = part.content_type().filter(|c| c.ctype().eq_ignore_ascii_case("image"))?;
+    let name: String = kind.subtype()?.chars().filter(|c| c.is_ascii_alphanumeric() || "+-.".contains(*c)).collect();
+    Some((format!("image/{}", name.to_ascii_lowercase()), part.decoded().into_owned()))
+}
+
+/// The words of a message in small letters, for the Body rule of filters.
+pub fn searchable(raw: &[u8]) -> String {
+    let m = parse(raw);
+    let mut text = m.text;
+    if let Some(h) = &m.html {
+        text += "\n";
+        text += &crate::richtext::from_html(h).plain();
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    text.chars().take(65_536).collect()
+}
+
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let m = MessageParser::default().parse(raw)?;
     m.attachments().nth(index).map(|p| p.decoded().into_owned())
+}
+
+fn is_image(p: &mail_parser::MessagePart<'_>) -> bool {
+    p.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("image"))
 }
 
 /// A name that is safe as a file name on Windows, whatever the sender wrote.
@@ -156,6 +222,15 @@ mod tests {
         assert_eq!(e.from, Address { name: "Élodie Mercier".into(), email: "e@x.tn".into() });
         assert_eq!(e.subject, "Réunion – 4");
         assert!(e.attachment);
+    }
+
+    #[test]
+    fn facts_for_filters() {
+        let f = facts(b"From: A <a@x.tn>\r\nX-Priority: 1 (Highest)\r\nList-Id: Long\r\n\tname <l.x.tn>\r\nBcc: b@x.tn\r\n\r\n", 3);
+        assert_eq!((f.uid, f.priority, f.bcc[0].email.as_str()), (3, 5, "b@x.tn"));
+        assert!(f.headers.contains(&("list-id".into(), "Long name <l.x.tn>".into())));
+        assert_eq!(facts(b"Importance: Low\r\n\r\n", 1).priority, 2);
+        assert_eq!(facts(b"Subject: x\r\n\r\n", 1).priority, 3);
     }
 
     #[test]

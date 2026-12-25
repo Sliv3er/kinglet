@@ -111,7 +111,7 @@ export component PlainButton inherits Rectangle {
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 14px;
-        Label { text: root.text; color: root.primary ? (Theme.dark ? #10151c : white) : Theme.text; overflow: clip; }
+        Label { text: root.text; color: root.primary ? (Theme.dark ? #10151c : white) : Theme.text; overflow: clip; horizontal-alignment: center; }
     }
     area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }

@@ -1,5 +1,6 @@
 //! Plain data shared by the mail engine and the window.
 
+use crate::filters::Filter;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -107,7 +108,6 @@ pub struct Envelope {
     pub uid: u32,
     pub from: Address,
     pub to: Vec<Address>,
-    pub cc: Vec<Address>,
     pub subject: String,
     /// Seconds since 1970, when the server received the message.
     pub date: i64,
@@ -174,8 +174,10 @@ pub enum Cmd {
     Delete { path: String, uids: Vec<u32> },
     Archive { path: String, uids: Vec<u32> },
     Counts,
-    /// Applies the filters to everything in the inbox, not only to new mail.
-    RunFilters,
+    /// Applies these filters to a folder, or only to some of its messages.
+    RunFilters { path: String, uids: Option<Vec<u32>>, filters: Vec<Filter> },
+    /// Applies the periodic filters to the inbox.
+    Periodic,
     Send { ticket: u32, mail: Box<Outgoing> },
     SaveDraft { ticket: u32, mail: Box<Outgoing> },
 }
@@ -189,9 +191,11 @@ pub enum Event {
     Body { path: String, uid: u32, raw: Arc<Vec<u8>> },
     /// New unread mail in the inbox.
     Arrived(Vec<Envelope>),
-    /// The filters handled mail: how many messages went to which folder. `asked` tells an answer
-    /// to [`Cmd::RunFilters`] from the work done on new mail.
-    Sorted { to: Vec<(String, usize)>, asked: bool },
+    /// The filters handled mail: how many messages went to which folder, and how many were
+    /// changed but stayed. `asked` tells an answer to [`Cmd::RunFilters`] from the rest.
+    Sorted { moved: Vec<(String, usize)>, kept: usize, asked: bool },
+    /// A line for the filter log.
+    Log(String),
     /// A sent mail or saved draft is done. The note is something the user should still know.
     Done { ticket: u32, note: Option<String> },
     /// A sent mail or saved draft failed, the composer must stay open.
