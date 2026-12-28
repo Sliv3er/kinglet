@@ -6,7 +6,7 @@ use crate::model::*;
 use crate::net::{self, Stream};
 use crate::reader::{Ask, Reader};
 use crate::store::Store;
-use crate::{config, mime, smtp, utf7};
+use crate::{config, filters, local, mime, smtp, utf7};
 use anyhow::{Context, Result, anyhow, bail};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Flag as ImapFlag, Mailbox, NameAttribute};
@@ -183,6 +183,8 @@ pub struct Engine {
     tx: mpsc::UnboundedSender<Job>,
     reader: mpsc::UnboundedSender<Ask>,
     store: Option<Arc<Store>>,
+    /// The folders on this computer instead of a server.
+    local: bool,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 
@@ -200,6 +202,7 @@ impl Engine {
             mark: config::mark(&account.id),
             known: None,
             forwarded: HashSet::new(),
+            spared: HashSet::new(),
             filters,
             account: account.clone(),
             password: password.clone(),
@@ -219,7 +222,48 @@ impl Engine {
         let idle = watch_inbox(account.clone(), password.clone(), store.clone(), tx.clone());
         let ahead = Reader { account, password, store: store.clone(), emit, worker: tx.clone() }.run(asks);
         let tasks = vec![rt.spawn(worker.run(rx)).abort_handle(), rt.spawn(idle).abort_handle(), rt.spawn(ahead).abort_handle()];
-        let engine = Engine { tx, reader, store, tasks };
+        let engine = Engine { tx, reader, store, local: false, tasks };
+        engine.send(Cmd::Start);
+        engine
+    }
+
+    /// The local folders, which take the same commands as an account.
+    pub fn local(rt: &tokio::runtime::Handle, emit: Emit) -> Engine {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reader, mut asks) = mpsc::unbounded_channel();
+        let work = async move {
+            emit(Event::State(State::Online));
+            emit(Event::Folders(local::folders()));
+            loop {
+                let result = tokio::select! {
+                    job = rx.recv() => match job {
+                        Some(Job::Cmd(c)) => at_home(c),
+                        Some(_) => continue,
+                        None => return,
+                    },
+                    ask = asks.recv() => match ask {
+                        Some(Ask::Read { path, uid, .. }) => {
+                            emit(match local::body(uid) {
+                                Some(raw) => Event::Body { path, uid, raw: Arc::new(raw), partial: false },
+                                None => Event::Unreadable { path, uid, error: "This message is no longer here".into() },
+                            });
+                            continue;
+                        }
+                        Some(_) => continue,
+                        None => return,
+                    },
+                };
+                // Also after an error, the window may have shown the change already.
+                if let Err(e) = result.and_then(|()| {
+                    emit(Event::List { path: local::TRASH.into(), mails: Arc::new(local::list()?), more: false });
+                    Ok(())
+                }) {
+                    emit(Event::Failed(format!("{e:#}")));
+                }
+            }
+        };
+        let tasks = vec![rt.spawn(work).abort_handle()];
+        let engine = Engine { tx, reader, store: None, local: true, tasks };
         engine.send(Cmd::Start);
         engine
     }
@@ -234,12 +278,27 @@ impl Engine {
 
     /// The list of a folder as it was last time, without asking the server.
     pub fn list(&self, path: &str) -> Option<(Arc<Vec<Envelope>>, bool)> {
+        if self.local {
+            return Some((Arc::new(local::list().ok()?), false));
+        }
         let s = self.store.as_ref()?.list(path)?;
         Some((Arc::new(newest_first(&s.mails)), s.more))
     }
 
     pub fn body(&self, path: &str, uid: u32) -> Option<Arc<Vec<u8>>> {
+        if self.local {
+            return local::body(uid).map(Arc::new);
+        }
         self.store.as_ref()?.body(path, uid).map(Arc::new)
+    }
+}
+
+/// A command for the local folders.
+fn at_home(c: Cmd) -> Result<()> {
+    match c {
+        Cmd::SetFlag { uids, flag, on, .. } => local::flag(&uids, flag, on),
+        Cmd::Delete { uids, .. } => local::remove(&uids),
+        _ => Ok(()),
     }
 }
 
@@ -355,6 +414,8 @@ struct Worker {
     /// Which filter forwarded which message. A command that is repeated after a lost
     /// connection must not send twice.
     forwarded: HashSet<(String, u32)>,
+    /// The Message-ID of mail the user put back into the inbox. The filters let it pass.
+    spared: HashSet<String>,
 }
 
 impl Worker {
@@ -561,6 +622,7 @@ impl Worker {
                 let to = self.archive().await?;
                 self.move_to(path, &left, &to).await
             }
+            Cmd::Restore(mails) => self.restore(mails).await,
             Cmd::RunFilters { path, uids, filters } => self.run_filters(path, uids.as_deref(), filters).await,
             Cmd::Periodic => self.periodic().await,
             Cmd::Send { .. } | Cmd::SaveDraft { .. } | Cmd::Read { .. } | Cmd::Ahead { .. } => unreachable!("handled elsewhere"),
@@ -779,6 +841,7 @@ impl Worker {
                     done = new.last().copied().unwrap_or(0).max(last);
                     for part in new.chunks(200) {
                         let mut mails = self.facts("INBOX", part).await?;
+                        mails.retain(|m| !m.headers.iter().any(|(n, v)| n == "message-id" && self.spared.contains(v.trim())));
                         result.add(self.apply("INBOX", &mut mails, &rules).await?);
                     }
                 }
@@ -1017,6 +1080,7 @@ impl Worker {
                 Action::Read => self.store(path, uids, "+FLAGS.SILENT (\\Seen)").await?,
                 Action::Unread => self.store(path, uids, "-FLAGS.SILENT (\\Seen)").await?,
                 Action::Star => self.store(path, uids, "+FLAGS.SILENT (\\Flagged)").await?,
+                Action::Copy(p) if p == local::TRASH => self.bring_home(path, uids).await?,
                 Action::Copy(p) => {
                     let s = self.select(path).await?;
                     within(LONG, s.uid_copy(join(uids), p)).await.with_context(|| format!("copying to {}", utf7::decode(p)))?;
@@ -1037,8 +1101,8 @@ impl Worker {
             }
         }
         let Some(to) = to.filter(|t| t != path) else { return Ok(None) };
-        self.transfer(path, uids, &to).await.with_context(|| format!("moving to {}", utf7::decode(&to)))?;
-        Ok(Some(self.folders.iter().find(|f| f.path == to).map_or_else(|| utf7::decode(&to), |f| f.label.clone())))
+        self.transfer(path, uids, &to).await.with_context(|| format!("moving to {}", filters::place(&to)))?;
+        Ok(Some(self.folders.iter().find(|f| f.path == to).map_or_else(|| filters::place(&to), |f| f.label.clone())))
     }
 
     async fn forward(&mut self, path: &str, uid: u32, to: &str) -> Result<()> {
@@ -1210,7 +1274,67 @@ impl Worker {
         self.gone(path, uids).await
     }
 
+    /// Copies messages to the Trash on this computer.
+    async fn bring_home(&mut self, path: &str, uids: &[u32]) -> Result<()> {
+        let mailbox = self.reselect(path).await?;
+        let from = format!("{}/{}/{path}", self.account.id, mailbox.uid_validity.unwrap_or(0));
+        // A few at a time, they come with everything attached.
+        for part in uids.chunks(10) {
+            let s = self.select(path).await?;
+            let what = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
+            let found = within(LONG, async { s.uid_fetch(join(part), what).await?.try_collect::<Vec<_>>().await }).await?;
+            let mut mails = Vec::new();
+            for f in &found {
+                let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
+                let mut e = mime::envelope(raw, uid);
+                e.size = raw.len() as u32;
+                if let Some(d) = f.internal_date() {
+                    e.date = d.timestamp();
+                }
+                apply_flags(&mut e, f.flags());
+                mails.push((format!("{from}/{uid}"), e, raw.to_vec()));
+            }
+            if let Some(lost) = part.iter().find(|u| !mails.iter().any(|(_, e, _)| e.uid == **u)) {
+                bail!("message {lost} could not be loaded, nothing was deleted");
+            }
+            local::keep(&mails)?;
+        }
+        self.emit(Event::Local);
+        Ok(())
+    }
+
+    /// The way back from this computer to the inbox.
+    async fn restore(&mut self, mails: &[(u32, Envelope, Arc<Vec<u8>>)]) -> Result<()> {
+        let mut result = Ok(());
+        for (id, e, raw) in mails {
+            if let Some(m) = mime::parse(raw).message_id {
+                self.spared.insert(format!("<{m}>"));
+            }
+            let flags: Vec<&str> = [(e.seen, "\\Seen"), (e.flagged, "\\Flagged"), (e.answered, "\\Answered")].iter().filter(|(on, _)| *on).map(|(_, f)| *f).collect();
+            let date = chrono::DateTime::from_timestamp(e.date, 0).unwrap_or_default().format("\"%d-%b-%Y %H:%M:%S +0000\"").to_string();
+            let s = self.session().await?;
+            result = within(LONG, s.append("INBOX", Some(&format!("({})", flags.join(" "))), Some(&date), raw.as_slice())).await;
+            if result.is_err() {
+                break;
+            }
+            local::remove(&[*id])?;
+        }
+        self.emit(Event::Local);
+        result?;
+        self.refresh("INBOX").await
+    }
+
     async fn transfer(&mut self, path: &str, uids: &[u32], to: &str) -> Result<()> {
+        if to == local::TRASH {
+            self.bring_home(path, uids).await?;
+            // They are on this computer now. Gmail keeps a copy of what is only removed from the
+            // inbox, so there they have to go through its Trash.
+            let trash = if self.account.is_gmail() { self.special(Kind::Trash).await? } else { None };
+            return match trash.filter(|t| t != path) {
+                Some(t) => Box::pin(self.transfer(path, uids, &t)).await,
+                None => self.remove(path, uids).await,
+            };
+        }
         let moves = self.caps.moves;
         let s = self.select(path).await?;
         if moves {

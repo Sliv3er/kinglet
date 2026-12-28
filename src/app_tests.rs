@@ -380,7 +380,7 @@ mod whole {
         assert_eq!((row(0).field, row(0).op, row(0).text.as_str()), (1, 2, "billing@example.test"));
         assert_eq!(
             r.get_folders().iter().map(|p| p.to_string()).collect::<Vec<_>>(),
-            ["Choose Folder…", "Inbox", "Drafts", "Sent", "Archive", "Trash", "Reçus", "Work", "Work/Invoices"]
+            ["Choose Folder…", "Trash on this PC (corbeille)", "Inbox", "Drafts", "Sent", "Archive", "Trash on the mail server", "Reçus", "Work", "Work/Invoices"]
         );
         desk.draw(last(), "new-filter", 720, 640);
         r.invoke_save();
@@ -415,6 +415,42 @@ mod whole {
         w.invoke_run();
         desk.until("sorted on request", || w.get_status() == "Filters moved 1 message to Trash");
         desk.until("invoice gone", || find("Your invoice for December").is_none());
+
+        // The Trash on this computer, and a date that starts at yesterday.
+        app.filter_form("sara", None, crate::filters::tests::filter("Old promo", vec![], vec![]));
+        let r = rules();
+        r.get_rules().set_row_data(0, RuleRow { field: 3, ..r.get_rules().row_data(0).unwrap() });
+        r.invoke_field_chosen(0);
+        assert_eq!(r.get_rules().row_data(0).unwrap().text, crate::filters::yesterday().as_str());
+        r.get_rules().set_row_data(0, RuleRow { op: 3, ..r.get_rules().row_data(0).unwrap() });
+        r.invoke_add_rule(0);
+        r.get_rules().set_row_data(1, RuleRow { text: "keep in mind".into(), ..r.get_rules().row_data(1).unwrap() });
+        r.get_actions().set_row_data(0, ActionRow { folder: 1, ..r.get_actions().row_data(0).unwrap() });
+        desk.draw(last(), "local-trash", 720, 640);
+        r.invoke_save();
+        assert!(app.rules_window().is_none(), "{}", r.get_error());
+        crate::live::deliver("Please keep in mind");
+        desk.until("brought home", || ui.get_status() == "Filters moved 1 message to the Trash on this PC");
+        app.open_view(View::Folder(local::ID.into(), local::TRASH.into()));
+        desk.until("listed here", || find("Please keep in mind") == Some(0));
+        app.pick(0, false, false);
+        desk.until("read here", || ui.get_message_shown() && ui.get_subject() == "Please keep in mind");
+        desk.draw(0, "local-folders", 1240, 1000);
+        // Its only way out is back to an inbox, or gone for good after a question.
+        assert_eq!(ui.get_targets().iter().map(|t| t.label.to_string()).collect::<Vec<_>>(), ["Inbox of sara@example.test", "Inbox of nour@example.test"]);
+        ui.invoke_act("delete".into());
+        assert_eq!(ui.get_ask_buttons().row_count(), 2);
+        ui.invoke_answer(0);
+        ui.invoke_move_to(0);
+        desk.until("gone from here", || app.mails.row_count() == 0);
+        app.open_view(View::Unified);
+        desk.until("back", || find("Please keep in mind").is_some());
+        app.filters.lock().unwrap().get_mut("sara").unwrap().retain(|f| f.name != "Old promo");
+        app.close_filters();
+        ui.invoke_act("filters".into());
+        let n = last();
+        let w = app.filters_window().unwrap();
+        w.invoke_pick(0, false, false);
 
         // More filters: a copied one, a taken name, order, search, on and off, delete.
         w.invoke_copy();

@@ -179,6 +179,8 @@ pub enum Cmd {
     /// Move to the Trash, or remove for good when already there.
     Delete { path: String, uids: Vec<u32> },
     Archive { path: String, uids: Vec<u32> },
+    /// Puts messages from this computer back into the inbox: their numbers here and their content.
+    Restore(Vec<(u32, Envelope, Arc<Vec<u8>>)>),
     Counts,
     /// Applies these filters to a folder, or only to some of its messages.
     RunFilters { path: String, uids: Option<Vec<u32>>, filters: Vec<Filter> },
@@ -203,6 +205,8 @@ pub enum Event {
     /// The filters handled mail: how many messages went to which folder, and how many were
     /// changed but stayed. `asked` tells an answer to [`Cmd::RunFilters`] from the rest.
     Sorted { moved: Vec<(String, usize)>, kept: usize, asked: bool },
+    /// The local folders got or lost messages.
+    Local,
     /// A line for the filter log.
     Log(String),
     /// A sent mail or saved draft is done. The note is something the user should still know.

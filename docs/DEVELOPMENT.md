@@ -7,6 +7,7 @@
 | `src/imap.rs` | The mail engine: folders, lists, moving, filtering |
 | `src/reader.rs` | The second connection: messages, unread counts, loading ahead |
 | `src/store.rs` | What is kept on disk, one SQLite file per account |
+| `src/local.rs` | Local Folders: mail that is only on this computer |
 | `src/net.rs` | Reaching a server: addresses, encryption |
 | `src/filters.rs` | What a filter is, which messages it fits, and what cannot be saved |
 | `src/smtp.rs` | Builds and sends messages |
@@ -67,6 +68,10 @@ knows about each message, so only new ones are loaded. A periodic filter cannot 
 which would repeat for ever, and a forwarded message carries a mark that stops two mailboxes from
 forwarding to each other.
 
+A move to `local::TRASH` is a download, a commit to `local-folders.db` that is read back, and only
+then a deletion on the server. If the connection breaks in between, the message is in both places and
+the next try keeps it once.
+
 Moves use `MOVE` when the server has it, otherwise copy, mark and `UID EXPUNGE`. Without UIDPLUS a
 plain `EXPUNGE` only runs when no other program has marked messages for deletion.
 
@@ -117,6 +122,7 @@ cargo test live -- --ignored --test-threads=1
 | `live_mailbox` | Folders, pages, reading, flags, moving, deleting |
 | `live_conversation` | Drafts, sending, live arrival at a second account |
 | `live_filters` | Filtering at every moment, each action, a missing folder, after a restart and on request |
+| `live_local_trash` | Bringing mail to this computer, off the server, and back |
 | `live_wrong_password_and_lost_server` | Refused sign-in, reconnecting |
 | `live_speed` | Prints how long the user waits, with 120 ms to the server, 40 folders and 1600 messages |
 | `live_ionos` | Connects to every 1&1 and IONOS server, without signing in. Needs the internet |

@@ -52,7 +52,7 @@ component Folders inherits Rectangle {
                 if f.note != "": Label { text: f.note; font-size: 12px; color: f.trouble ? Theme.error : Theme.soft; min-width: self.preferred-width; }
                 if f.unread > 0: Label { text: f.unread; font-size: 12px; font-weight: 600; color: Theme.accent; min-width: self.preferred-width; }
             }
-            if f.header: ContextMenuArea {
+            if f.header && !f.local: ContextMenuArea {
                 Menu {
                     MenuItem { title: "Account settings…"; activated => { root.settings(i); } }
                     MenuItem { title: "Remove account…"; activated => { root.remove(i); } }

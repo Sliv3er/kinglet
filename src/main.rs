@@ -7,6 +7,7 @@ mod filters;
 mod imap;
 #[cfg(test)]
 mod live;
+mod local;
 mod mime;
 mod model;
 mod net;

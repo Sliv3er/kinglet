@@ -74,7 +74,17 @@ A filter has a name, one or more moments, rules and actions:
 | Actions | Move or copy to a folder, forward, mark as read or unread, add a star, delete, stop filter execution |
 
 **To send certain mail to the Trash instead of the inbox:** make a rule such as *From contains
-shop.com*, choose *Delete Message* as the action, and press OK.
+shop.com*, choose *Move Message to* and a Trash, and press OK. There are two:
+
+- **Trash on this PC (corbeille)** is under *Local Folders*. The message is saved on your computer
+  first and then **deleted from the mail server**, so your phone no longer shows it either. It stays
+  until you delete it. On Gmail it goes to Gmail's own Trash too, which empties itself after 30 days.
+- **Trash on the mail server** is the one of your account. *Delete Message* does the same.
+
+To put a message from this PC back, right-click it and choose **Move to › Inbox of …**. The filters
+let it pass.
+
+A new Date rule starts with yesterday. You can write dates as 2026-12-31 or 31/12/2026.
 
 ![The Message Filters window](docs/images/filters.png)
 
@@ -88,9 +98,7 @@ shop.com*, choose *Delete Message* as the action, and press OK.
 - **Run Now** also runs selected filters that are turned off.
 - The Body rule reads the first 512 KB of a message.
 
-Filters work **while Kinglet is running**. Your phone may show a message until then. "Trash" is the
-Trash folder of the mail account, so everything filtered there is also in the Trash on your other
-devices, and your provider empties it on its own schedule (30 days for Gmail).
+Filters work **while Kinglet is running**. Your phone may show a message until then.
 
 Thunderbird's rules about tags, spam status and the address book, and its actions for tags,
 priority, spam status, threads and reply templates, are missing because Kinglet does not have those
@@ -142,7 +150,8 @@ copy is **not encrypted**, so whoever can open your Windows account can read it.
 its working files beside it and runs in private mode.
 
 To remove Kinglet, first remove your accounts in the **Accounts** menu, which also deletes their
-passwords and their mail on this computer. Then delete the exe and those two folders.
+passwords and the copy of their mail. *Local Folders* stay, as they are the only place that mail is:
+look through them before you go on. Then delete the exe and those two folders.
 
 ## Limits
 

@@ -4,7 +4,7 @@
 
 use crate::model::Address;
 use crate::utf7;
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -218,8 +218,8 @@ impl Action {
     /// What it did, for the filter log.
     pub fn done(&self) -> String {
         match self {
-            Action::Move(p) => format!("moved to {}", utf7::decode(p)),
-            Action::Copy(p) => format!("copied to {}", utf7::decode(p)),
+            Action::Move(p) => format!("moved to {}", place(p)),
+            Action::Copy(p) => format!("copied to {}", place(p)),
             Action::Forward(a) => format!("forwarded to {a}"),
             Action::Read => "marked as read".into(),
             Action::Unread => "marked as unread".into(),
@@ -294,8 +294,20 @@ fn number(op: Op, have: i64, want: i64) -> bool {
     }
 }
 
+/// 2026-12-31, or 31/12/2026 as people write it.
 pub fn day(value: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+    ["%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y"].iter().find_map(|f| NaiveDate::parse_from_str(value.trim(), f).ok()).filter(|d| d.year() > 1900)
+}
+
+/// The day before today, which a new date rule starts with.
+pub fn yesterday() -> String {
+    let today = Local::now().date_naive();
+    today.pred_opt().unwrap_or(today).format("%Y-%m-%d").to_string()
+}
+
+/// The name of a folder as people read it.
+pub fn place(path: &str) -> String {
+    if path == crate::local::TRASH { crate::local::LABEL.into() } else { utf7::decode(path) }
 }
 
 impl Term {
@@ -648,7 +660,9 @@ pub mod tests {
         bad(&|f| f.terms.clear());
         bad(&|f| f.terms[0].value = " ".into());
         bad(&|f| f.terms[0] = term(Field::Age, Op::Greater, "ten"));
-        bad(&|f| f.terms[0] = term(Field::Date, Op::Before, "31/12/2026"));
+        bad(&|f| f.terms[0] = term(Field::Date, Op::Before, "12/31/2026"));
+        assert_eq!((day("31/12/2026"), day("31.12.2026")), (day("2026-12-31"), day(" 2026-12-31 ")));
+        assert_eq!(day(&yesterday()).unwrap().succ_opt(), Some(Local::now().date_naive()));
         bad(&|f| f.actions.clear());
         bad(&|f| f.actions = vec![Action::Move(String::new())]);
         bad(&|f| f.actions = vec![Action::Forward("nobody".into())]);

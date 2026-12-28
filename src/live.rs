@@ -502,6 +502,72 @@ fn live_domains() {
     }
 }
 
+/// The Trash on this computer: filters bring mail there and take it off the server, and it can
+/// go back.
+#[test]
+#[ignore]
+fn live_local_trash() {
+    use crate::local;
+    let _server = TestServer::start();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let home = filter("home", vec![term(Field::Subject, Op::Contains, "promo")], vec![Action::Move(local::TRASH.into()), Action::Star]);
+    let copy = filter("copy", vec![term(Field::Subject, Op::Is, "both")], vec![Action::Copy(local::TRASH.into())]);
+    let sara = Box_::filtered(&rt, account("sara", 1143), "demopass", Lists::from([("sara".to_string(), vec![home.clone(), copy])]));
+    sara.list("INBOX");
+    std::thread::sleep(Duration::from_secs(1));
+    let sorted = |what: &str| {
+        sara.wait(what, |e| match e {
+            Event::Sorted { moved, kept, .. } => Some((moved.clone(), *kept)),
+            _ => None,
+        })
+    };
+    let subjects = |l: &[Envelope]| l.iter().map(|m| m.subject.clone()).collect::<Vec<_>>();
+
+    deliver("Promo é 1");
+    assert_eq!(sorted("brought home"), (vec![(local::LABEL.to_string(), 1)], 0));
+    let kept = local::list().unwrap();
+    assert_eq!(subjects(&kept), ["Promo é 1"]);
+    assert!(kept[0].flagged && kept[0].from.email == "amine@example.test" && kept[0].date > 0);
+    let raw = local::body(kept[0].uid).unwrap();
+    assert!(crate::mime::parse(&raw).text.contains("just arrived"));
+    // Nowhere on the server any more.
+    for f in ["INBOX", "Trash", "Archive"] {
+        assert!(!subjects(&sara.refresh(f)).contains(&"Promo é 1".to_string()), "{f}");
+    }
+    // A copy leaves the message where it is.
+    deliver("both");
+    assert_eq!(sorted("copied"), (vec![], 1));
+    assert_eq!(local::list().unwrap().len(), 2);
+    assert!(subjects(&sara.refresh("INBOX")).contains(&"both".to_string()));
+    // A message that comes twice after a lost connection is there once.
+    let twice = ("sara/1/INBOX/7".to_string(), kept[0].clone(), raw.clone());
+    local::keep(&[twice.clone()]).unwrap();
+    local::keep(&[twice]).unwrap();
+    assert_eq!(local::list().unwrap().len(), 3);
+    assert!(local::keep(&[("x".into(), kept[0].clone(), Vec::new())]).is_err(), "an empty message is refused");
+
+    // Back to the inbox. The same filter must not take it again.
+    sara.engine.send(Cmd::Restore(vec![(kept[0].uid, kept[0].clone(), Arc::new(raw))]));
+    let back = sara.wait("back in the inbox", |e| match e {
+        Event::List { path, mails, .. } if path == "INBOX" => mails.iter().find(|m| m.subject == "Promo é 1").cloned(),
+        _ => None,
+    });
+    assert!(back.flagged && back.date == kept[0].date);
+    assert!(!local::list().unwrap().iter().any(|m| m.uid == kept[0].uid));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(subjects(&sara.refresh("INBOX")).contains(&"Promo é 1".to_string()), "it stays");
+
+    // Many at once, by hand.
+    let all: Vec<u32> = sara.refresh("INBOX").iter().map(|m| m.uid).take(25).collect();
+    let before = local::list().unwrap().len();
+    sara.engine.send(Cmd::Move { path: "INBOX".into(), uids: all.clone(), to: local::TRASH.into() });
+    sara.settles("INBOX", "moved home", |l| l.iter().all(|m| !all.contains(&m.uid)));
+    // The message that was copied before is the same one, it is kept once.
+    let here = local::list().unwrap();
+    assert_eq!(here.len(), before + all.len() - 1);
+    assert_eq!(subjects(&here).iter().filter(|s| *s == "both").count(), 1);
+}
+
 /// How long the user waits with a distant server and a full mailbox. Prints the times.
 #[test]
 #[ignore]

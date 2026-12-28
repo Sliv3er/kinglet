@@ -518,8 +518,14 @@ impl App {
             }
         }
         let (mut names, mut places) = self.folders_of(account);
-        names.insert(0, "Choose Folder…".into());
-        places.insert(0, String::new());
+        // Two of them are called Trash, so both say where they are.
+        for (name, path) in names.iter_mut().zip(&places) {
+            if self.st.borrow().boxes.get(account).is_some_and(|b| b.folders.iter().any(|f| f.path == *path && f.kind == Kind::Trash)) {
+                *name = format!("{name} on the mail server");
+            }
+        }
+        names.splice(0..0, ["Choose Folder…".into(), "Trash on this PC (corbeille)".into()]);
+        places.splice(0..0, [String::new(), local::TRASH.into()]);
         for a in &f.actions {
             // A folder that is not there now, offline for example, must survive an edit.
             if let Action::Move(p) | Action::Copy(p) = a
@@ -683,7 +689,9 @@ impl Form {
         let op = Op::from_label(row.ops.row_data(row.op as usize).unwrap_or_default().as_str());
         let op = op.filter(|o| field.ops().contains(o)).unwrap_or(field.ops()[0]);
         let number = matches!(field, Field::Date | Field::Age | Field::Size);
-        let value = if number || !field.choices().is_empty() { String::new() } else { row.text.into() };
+        let value = if field == Field::Date {
+            filters::yesterday()
+        } else if number || filters::day(&row.text).is_some() || !field.choices().is_empty() { String::new() } else { row.text.into() };
         self.rules.set_row_data(i, rule_row(&Term { field, op, value }, &self.fields.borrow()));
     }
 

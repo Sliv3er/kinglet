@@ -4,7 +4,7 @@ use crate::imap::{Emit, Engine};
 use crate::mime::{self, Mail};
 use crate::model::*;
 use crate::richtext::{self, Kind as BlockKind, Rich};
-use crate::{autoconfig, config, filters, notify, store};
+use crate::{autoconfig, config, filters, local, notify, store};
 use chrono::{Datelike, Local, TimeZone};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, StyledText, VecModel};
 use std::cell::{Cell, RefCell};
@@ -231,6 +231,7 @@ impl App {
             Ok(accounts) => {
                 let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
                 let filters = self.load_filters(&ids);
+                self.open_local();
                 store::tidy(&ids);
                 for a in accounts {
                     match config::password(&a.id) {
@@ -257,7 +258,25 @@ impl App {
         }
     }
 
+    /// The folders on this computer stand beside the accounts.
+    fn open_local(self: &Rc<Self>) {
+        let generation = {
+            let mut st = self.st.borrow_mut();
+            if st.boxes.contains_key(local::ID) {
+                return;
+            }
+            st.counter += 1;
+            st.counter
+        };
+        let emit: Emit = Arc::new(move |e| post(move |app| app.event(local::ID, generation, e)));
+        let engine = Engine::local(self.rt.handle(), emit);
+        let b = Mailbox { engine, generation, state: State::Online, folders: local::folders(), lists: HashMap::new() };
+        self.st.borrow_mut().boxes.insert(local::ID.into(), b);
+        self.refresh_folders();
+    }
+
     pub fn open_account(self: &Rc<Self>, account: Account, password: String) {
+        self.open_local();
         let generation = {
             let mut st = self.st.borrow_mut();
             st.counter += 1;
@@ -633,6 +652,11 @@ impl App {
                 drop(st);
                 self.sorted(moved, kept, asked);
             }
+            Event::Local => {
+                if let Some(b) = st.boxes.get(local::ID) {
+                    b.engine.send(Cmd::Refresh(local::TRASH.into()));
+                }
+            }
             Event::Log(line) => {
                 drop(st);
                 self.log(&line);
@@ -702,8 +726,10 @@ impl App {
             });
             keys.push((String::new(), None));
         }
-        for a in &st.accounts {
-            let Some(b) = st.boxes.get(&a.id) else { continue };
+        // The local folders come last, like in Thunderbird.
+        let accounts = st.accounts.iter().map(|a| (a.id.as_str(), a.email.as_str()));
+        for (id, name) in accounts.chain([(local::ID, "Local Folders")]) {
+            let Some(b) = st.boxes.get(id) else { continue };
             let (note, trouble) = match b.state {
                 State::Online => ("", false),
                 State::Connecting => ("Connecting…", false),
@@ -711,15 +737,16 @@ impl App {
                 State::Refused(_) => ("Sign-in refused", true),
             };
             rows.push(FolderRow {
-                label: a.email.as_str().into(),
+                label: name.into(),
                 header: true,
+                local: id == local::ID,
                 note: note.into(),
                 trouble,
                 ..Default::default()
             });
-            keys.push((a.id.clone(), None));
+            keys.push((id.to_string(), None));
             for f in &b.folders {
-                let here = matches!(&st.view, Some(View::Folder(id, p)) if *id == a.id && *p == f.path);
+                let here = matches!(&st.view, Some(View::Folder(a, p)) if a == id && *p == f.path);
                 rows.push(FolderRow {
                     label: f.label.as_str().into(),
                     depth: f.depth as i32,
@@ -729,7 +756,7 @@ impl App {
                     selected: here,
                     ..Default::default()
                 });
-                keys.push((a.id.clone(), Some(f.path.clone())));
+                keys.push((id.to_string(), Some(f.path.clone())));
             }
         }
         st.folder_rows = keys;
@@ -753,7 +780,15 @@ impl App {
         let here = st.current.as_ref().map(|k| k.path.clone());
         let mut rows = Vec::new();
         let mut paths = Vec::new();
-        if let Some(b) = account.and_then(|a| st.boxes.get(&a)) {
+        if account.as_deref() == Some(local::ID) {
+            // Back to a mail server.
+            for a in &st.accounts {
+                rows.push(Target { label: format!("Inbox of {}", a.email).into(), depth: 0 });
+                paths.push(a.id.clone());
+            }
+        } else if let Some(b) = account.and_then(|a| st.boxes.get(&a)) {
+            rows.push(Target { label: "Trash on this PC (corbeille)".into(), depth: 0 });
+            paths.push(local::TRASH.into());
             for f in b.folders.iter().filter(|f| f.selectable && Some(&f.path) != here.as_ref()) {
                 rows.push(Target { label: format!("{}{}", "    ".repeat(f.depth), f.label).into(), depth: f.depth as i32 });
                 paths.push(f.path.clone());
@@ -1097,6 +1132,9 @@ impl App {
             "reply" => self.reply(false),
             "reply-all" => self.reply(true),
             "forward" => self.forward(),
+            "archive" if self.st.borrow().current.as_ref().is_some_and(|k| k.account == local::ID) => {
+                self.status("Use “Move to” to put this mail back into an inbox", false);
+            }
             "archive" => self.take_away(|path, uids| Cmd::Archive { path, uids }),
             "delete" => self.delete(),
             "star" => {
@@ -1283,7 +1321,28 @@ impl App {
         let (Some(to), Some(account)) = (to, account) else { return };
         // Folders belong to one account, messages of the others stay where they are.
         self.st.borrow_mut().selected.retain(|k| k.account == account);
-        self.take_away(|path, uids| Cmd::Move { path, uids, to: to.clone() });
+        if account != local::ID {
+            return self.take_away(|path, uids| Cmd::Move { path, uids, to: to.clone() });
+        }
+        let mails: Vec<_> = {
+            let st = self.st.borrow();
+            let Some(b) = st.boxes.get(local::ID) else { return };
+            let chosen = st.items.iter().filter(|i| st.selected.contains(&i.key));
+            chosen.filter_map(|i| Some((i.mail.uid, i.mail.clone(), b.engine.body(local::TRASH, i.mail.uid)?))).collect()
+        };
+        if let Some(b) = self.st.borrow().boxes.get(&to) {
+            b.engine.send(Cmd::Restore(mails));
+        }
+        self.status("Putting the mail back into the inbox…", false);
+    }
+
+    /// The account to answer from. Mail on this computer belongs to whom it was written.
+    fn origin(st: &St, s: &Shown) -> String {
+        if s.key.account != local::ID {
+            return s.key.account.clone();
+        }
+        let to = |a: &&Account| s.mail.to.iter().chain(&s.mail.cc).any(|t| t.email.eq_ignore_ascii_case(&a.email));
+        st.accounts.iter().find(to).or(st.accounts.first()).map(|a| a.id.clone()).unwrap_or_default()
     }
 
     // ---- the reading pane -----------------------------------------------------------------
@@ -1458,10 +1517,10 @@ impl App {
             let Some(s) = &st.shown else { return };
             // Only the account that holds the message: people also write between their own accounts.
             let mine: Vec<String> =
-                st.accounts.iter().filter(|a| a.id == s.key.account).map(|a| a.email.to_lowercase()).collect();
+                st.accounts.iter().filter(|a| a.id == Self::origin(&st, s)).map(|a| a.email.to_lowercase()).collect();
             let mut m = reply_to(&s.mail, &body_text(&s.mail, &s.rich), &mine, all);
-            m.answers = Some((s.key.path.clone(), s.key.uid));
-            (m, s.key.account.clone())
+            m.answers = (s.key.account != local::ID).then(|| (s.key.path.clone(), s.key.uid));
+            (m, Self::origin(&st, s))
         };
         self.compose(mail, Some(origin), true);
     }
@@ -1483,7 +1542,7 @@ impl App {
             let st = self.st.borrow();
             let Some(s) = &st.shown else { return };
             let out = forwarded(&s.mail, &s.raw);
-            (out, s.key.account.clone())
+            (out, Self::origin(&st, s))
         };
         self.compose(mail, Some(origin), false);
     }
