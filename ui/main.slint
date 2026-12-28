@@ -71,6 +71,7 @@ component Mails inherits Rectangle {
     in property <string> empty;
     in property <[Target]> targets;
     in property <bool> show-account;
+    in property <bool> has-older;
     callback pick(int, bool, bool);
     callback menu-for(int);
     callback star(int);
@@ -129,6 +130,10 @@ component Mails inherits Rectangle {
                     horizontal-alignment: center;
                 }
                 list := ListView {
+                    // Older messages come in before the end is reached.
+                    changed content-y => {
+                        if (root.has-older && -self.content-y + 3 * self.visible-height > self.content-height) { root.older(); }
+                    }
                     for m[i] in root.rows: Rectangle {
                         height: root.row-height;
                         width: list.visible-width;
@@ -248,6 +253,7 @@ component Reader inherits Rectangle {
     in property <string> date;
     in property <[BlockRow]> blocks;
     in property <[FileRow]> files;
+    in property <bool> loading-files;
     in property <bool> shown;
     in property <bool> draft;
     in property <string> placeholder;
@@ -329,6 +335,12 @@ component Reader inherits Rectangle {
                 }
             }
         }
+        if root.loading-files: Rectangle {
+            height: 34px;
+            background: Theme.bar;
+            Rectangle { y: 0; height: 1px; background: Theme.line; }
+            Label { x: 20px; text: "Loading the attachments…"; color: Theme.soft; }
+        }
         if root.files.length > 0: Rectangle {
             background: Theme.bar;
             Rectangle { y: 0; height: 1px; background: Theme.line; }
@@ -376,6 +388,7 @@ export component MainWindow inherits Window {
     in property <string> list-summary;
     in property <string> list-empty;
     in property <bool> show-account;
+    in property <bool> has-older;
     in property <[Target]> targets;
     in property <string> window-title: "Kinglet";
 
@@ -407,6 +420,7 @@ export component MainWindow inherits Window {
     in property <bool> draft;
     in property <[BlockRow]> blocks;
     in property <[FileRow]> files;
+    in property <bool> loading-files;
 
     in property <string> status;
     in property <bool> status-error;
@@ -551,6 +565,7 @@ export component MainWindow inherits Window {
                 empty: root.list-empty;
                 targets: root.targets;
                 show-account: root.show-account;
+                has-older: root.has-older;
                 pick(i, c, s) => { root.pick(i, c, s); }
                 menu-for(i) => { root.menu-for(i); }
                 star(i) => { root.star(i); }
@@ -577,6 +592,7 @@ export component MainWindow inherits Window {
                 toggle-html => { root.act("html"); }
                 blocks: root.blocks;
                 files: root.files;
+                loading-files: root.loading-files;
                 link(u) => { root.link(u); }
                 save-file(i) => { root.save-file(i); }
                 save-all => { root.save-all(); }

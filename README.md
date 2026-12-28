@@ -14,10 +14,12 @@ Mozilla.
 
 ## What it does
 
+- **Fast.** Folders and mail it has seen are kept on your computer and open at once. The newest
+  messages are loaded before you click them, and a large attachment never holds up its text.
 - **Several accounts**, with their inboxes together in one list or apart. Gmail and any other
   provider with IMAP and SMTP.
-- **Finds the servers** from your address, also when your school or company has its mail at Google
-  or another known provider.
+- **Finds the servers** from your address, also for a domain of your own at 1&1, IONOS, Google,
+  Strato and many other providers.
 - **New mail at once.** The server tells Kinglet when something arrives, and Windows shows an
   alert. Clicking it opens the message. The taskbar button flashes too.
 - **Filters like Thunderbird's**, with the same rules and actions. They work before mail reaches
@@ -47,8 +49,11 @@ Google does not accept your normal password from mail programs like this one. Yo
 ### Other providers
 
 Enter your address and password. If your provider offers app passwords, use one. If Kinglet does not
-find the servers for sure, it shows its best guess so you can correct it. Any server that accepts a
-password over IMAP should work. Outlook.com and Microsoft 365 do not work, see
+find the servers for sure, it shows what answered so you can check it. Any server that accepts a
+password over IMAP should work.
+
+**1&1 and IONOS:** use the address and password of the mailbox, not those of the customer account.
+It works for addresses on your own domain too. Outlook.com and Microsoft 365 do not work, see
 [Limits](#limits).
 
 ## Filters
@@ -127,19 +132,21 @@ message**. As text, nothing is loaded.
   without encryption, except to a server on the same computer.
 - To find your servers it uses only the part after the @, never your full address. It asks
   [Mozilla's provider database](https://github.com/thunderbird/autoconfig), then that domain itself
-  and its mail records, and last tries the usual server names.
+  and its mail records, and last tries the usual server names there and at whoever receives its mail.
 - Saved attachments carry the Windows mark for downloaded files, so its usual warnings still apply.
 
 Settings are in `%APPDATA%\Kinglet`: accounts without passwords, filters, and how far the filters
-got in each inbox. Your mail stays on the server, Kinglet copies nothing to disk. The HTML view keeps
-its working files in `%LOCALAPPDATA%\Kinglet` and runs in private mode.
+got in each inbox. Your mail stays on the server. A copy of the lists and of the messages it has
+loaded is in `%LOCALAPPDATA%\Kinglet\mail`, up to 500 MB for each account. Like in Thunderbird this
+copy is **not encrypted**, so whoever can open your Windows account can read it. The HTML view keeps
+its working files beside it and runs in private mode.
 
 To remove Kinglet, first remove your accounts in the **Accounts** menu, which also deletes their
-passwords. Then delete the exe and those two folders.
+passwords and their mail on this computer. Then delete the exe and those two folders.
 
 ## Limits
 
-- No reading offline and no search.
+- No search. Without a connection you can read what was loaded before, but not move or send.
 - No Outlook.com or Microsoft 365. Microsoft only accepts OAuth sign-in there.
 - Messages are written as plain text.
 - Alerts and filters stop when the program is closed. If no alert appears, check **Settings › System ›

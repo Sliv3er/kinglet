@@ -9,16 +9,19 @@ mod imap;
 mod live;
 mod mime;
 mod model;
+mod net;
 mod notify;
 mod page;
+mod reader;
 mod richtext;
 mod smtp;
+mod store;
 mod utf7;
 
 use slint::ComponentHandle;
 
 fn main() -> Result<(), slint::PlatformError> {
-    let _ = imap::crypto().install_default();
+    let _ = net::crypto().install_default();
     let app = app::App::new()?;
     app::place(app.ui.window(), 1240.0, 760.0);
     app.ui.show()?;

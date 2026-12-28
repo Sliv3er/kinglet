@@ -4,7 +4,7 @@ use crate::imap::{Emit, Engine};
 use crate::mime::{self, Mail};
 use crate::model::*;
 use crate::richtext::{self, Kind as BlockKind, Rich};
-use crate::{autoconfig, config, filters, notify};
+use crate::{autoconfig, config, filters, notify, store};
 use chrono::{Datelike, Local, TimeZone};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, StyledText, VecModel};
 use std::cell::{Cell, RefCell};
@@ -65,6 +65,8 @@ struct Shown {
     mail: Mail,
     rich: Rich,
     raw: Arc<Vec<u8>>,
+    /// Only the beginning is here, the attachments follow.
+    partial: bool,
 }
 
 struct Composer {
@@ -91,12 +93,17 @@ struct St {
     current: Option<Key>,
     anchor: Option<Key>,
     shown: Option<Shown>,
-    bodies: VecDeque<(Key, Arc<Vec<u8>>)>,
+    /// The last value tells that only the beginning is here.
+    bodies: VecDeque<(Key, Arc<Vec<u8>>, bool)>,
     folder_rows: Vec<(String, Option<String>)>,
     targets: Vec<String>,
     composers: HashMap<u32, Rc<Composer>>,
     account_window: Option<Rc<AccountWindow>>,
     editing: Option<Account>,
+    /// The servers in the account window were guessed, nobody confirmed them.
+    guessed: bool,
+    /// Older messages are on their way.
+    older: bool,
     counter: u32,
 }
 
@@ -224,6 +231,7 @@ impl App {
             Ok(accounts) => {
                 let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
                 let filters = self.load_filters(&ids);
+                store::tidy(&ids);
                 for a in accounts {
                     match config::password(&a.id) {
                         Ok(p) => self.open_account(a, p),
@@ -267,13 +275,16 @@ impl App {
                 post(move |app| app.event(&id, generation, e));
             })
         };
-        let mailbox = Mailbox {
+        let mut mailbox = Mailbox {
             engine: Engine::start(self.rt.handle(), account, password, self.filters.clone(), emit),
             generation,
             state: State::Connecting,
             folders: Vec::new(),
             lists: HashMap::new(),
         };
+        if let Some(l) = mailbox.engine.list("INBOX") {
+            mailbox.lists.insert("INBOX".into(), l);
+        }
         {
             let mut st = self.st.borrow_mut();
             st.boxes.insert(id.clone(), mailbox);
@@ -324,7 +335,7 @@ impl App {
                 let mut st = app.st.borrow_mut();
                 st.accounts.retain(|x| x.id != a.id);
                 st.boxes.remove(&a.id);
-                st.bodies.retain(|(k, _)| k.account != a.id);
+                st.bodies.retain(|(k, ..)| k.account != a.id);
                 st.selected.clear();
                 (st.current, st.anchor, st.shown) = (None, None, None);
                 st.view = match st.accounts.as_slice() {
@@ -339,6 +350,7 @@ impl App {
             }
             config::forget_password(&a.id);
             config::forget_mark(&a.id);
+            store::forget(a.id.clone());
             app.drop_filters_of(&a.id);
             app.refresh_folders();
             app.show_list();
@@ -433,8 +445,8 @@ impl App {
         }
         w.set_busy(true);
         w.set_note("Looking for the servers…".into());
-        std::thread::spawn(move || {
-            let found = autoconfig::lookup(&email);
+        self.rt.spawn(async move {
+            let found = autoconfig::lookup(&email).await;
             post(move |app| {
                 let Some(w) = app.account_window().filter(|w| w.get_email().trim() == email) else { return };
                 w.set_busy(false);
@@ -445,11 +457,18 @@ impl App {
                     let host = f.imap.host;
                     return w.set_error(format!("{host} only accepts a sign-in through its web page, which Kinglet does not support yet").into());
                 }
-                if f.known {
-                    app.account_check();
-                } else {
-                    w.set_servers_shown(true);
-                    w.set_note("These servers are a guess, check them".into());
+                app.st.borrow_mut().guessed = f.sure != autoconfig::Sure::Known;
+                match f.sure {
+                    autoconfig::Sure::Known | autoconfig::Sure::Answered => app.account_check(),
+                    autoconfig::Sure::Foreign => {
+                        w.set_servers_shown(true);
+                        w.set_note("These servers answered. Is this your provider?".into());
+                    }
+                    autoconfig::Sure::Guess => {
+                        w.set_servers_shown(true);
+                        let domain = email.rsplit('@').next().unwrap_or_default();
+                        w.set_error(format!("No mail server was found for {domain}. Enter the names your provider gives for IMAP and SMTP").into());
+                    }
                 }
             });
         });
@@ -491,26 +510,31 @@ impl App {
             return w.set_error("Enter the password".into());
         }
         w.set_busy(true);
-        w.set_note("Signing in…".into());
+        w.set_note(format!("Signing in at {}…", account.imap.host).into());
+        let guessed = self.st.borrow().guessed;
         self.rt.spawn(async move {
-            let result = crate::imap::test(&account, &password).await;
+            let result = crate::imap::settle(&account, &password, guessed).await;
             post(move |app| {
                 let Some(w) = app.account_window().filter(|w| w.get_email().trim() == account.email) else { return };
                 w.set_busy(false);
                 w.set_note("".into());
-                let saved = result.and_then(|_| {
+                let saved = result.and_then(|(account, trouble)| {
                     config::set_password(&account.id, &password)?;
                     let mut all = app.st.borrow().accounts.clone();
                     match all.iter_mut().find(|a| a.id == account.id) {
                         Some(a) => *a = account.clone(),
                         None => all.push(account.clone()),
                     }
-                    config::save(&all)
+                    config::save(&all)?;
+                    Ok((account, trouble))
                 });
                 match saved {
-                    Ok(()) => {
+                    Ok((account, trouble)) => {
                         app.close_account_window();
-                        app.status(&format!("{} is ready", account.email), false);
+                        match trouble {
+                            None => app.status(&format!("{} is ready", account.email), false),
+                            Some(t) => app.status(&format!("{} can receive, but not send yet. {t}", account.email), true),
+                        }
                         app.open_account(account, password);
                     }
                     Err(e) => {
@@ -555,6 +579,7 @@ impl App {
             }
             Event::List { path, mails, more } => {
                 b.lists.insert(path.clone(), (mails, more));
+                let waited = std::mem::take(&mut st.older);
                 let visible = match &st.view {
                     Some(View::Unified) => path == "INBOX",
                     Some(View::Folder(a, p)) => a == id && *p == path,
@@ -563,15 +588,18 @@ impl App {
                 drop(st);
                 if visible {
                     self.show_list();
+                    if waited {
+                        self.status("", false);
+                    }
                 }
             }
-            Event::Body { path, uid, raw } => {
+            Event::Body { path, uid, raw, partial } => {
                 let key = Key { account: id.into(), path, uid };
-                st.bodies.retain(|(k, _)| *k != key);
-                st.bodies.push_back((key.clone(), raw));
+                st.bodies.retain(|(k, ..)| *k != key);
+                st.bodies.push_back((key.clone(), raw, partial));
                 // Forty messages, or fewer when they are large. The last one always stays.
                 while st.bodies.len() > 40
-                    || (st.bodies.len() > 1 && st.bodies.iter().map(|(_, r)| r.len()).sum::<usize>() > 60_000_000)
+                    || (st.bodies.len() > 1 && st.bodies.iter().map(|(_, r, _)| r.len()).sum::<usize>() > 60_000_000)
                 {
                     st.bodies.pop_front();
                 }
@@ -579,6 +607,14 @@ impl App {
                 drop(st);
                 if wanted {
                     self.show_message();
+                }
+            }
+            Event::Unreadable { path, uid, error } => {
+                let wanted = st.current.as_ref().is_some_and(|k| k.account == id && k.path == path && k.uid == uid);
+                drop(st);
+                if wanted {
+                    self.status(&error, true);
+                    self.ui.set_message_placeholder("This message could not be loaded".into());
                 }
             }
             Event::Arrived(mails) => {
@@ -765,6 +801,15 @@ impl App {
                 st.selected.clear();
                 (st.current, st.anchor, st.shown) = (None, None, None);
             }
+            // What was there last time shows at once, the server corrects it.
+            if let View::Folder(a, p) = &view
+                && let Some(b) = st.boxes.get_mut(a)
+                && !b.lists.contains_key(p)
+                && let Some(l) = b.engine.list(p)
+            {
+                b.lists.insert(p.clone(), l);
+            }
+            st.older = false;
             st.view = Some(view);
         }
         self.get();
@@ -888,6 +933,7 @@ impl App {
             self.mails.remove(self.mails.row_count() - 1);
         }
         self.ui.set_show_account(unified);
+        self.ui.set_has_older(more);
         self.ui.set_current(current.map_or(-1, |i| i as i32));
         if lost {
             self.show_message();
@@ -1019,6 +1065,9 @@ impl App {
     }
 
     fn older(&self) {
+        if std::mem::replace(&mut self.st.borrow_mut().older, true) {
+            return;
+        }
         let st = self.st.borrow();
         let ids: Vec<(&String, &str)> = match &st.view {
             Some(View::Unified) => st.accounts.iter().map(|a| (&a.id, "INBOX")).collect(),
@@ -1126,15 +1175,13 @@ impl App {
     /// Changes the lists at once. The server's answer replaces them a moment later.
     fn change(&self, keys: &HashSet<Key>, f: impl Fn(&mut Envelope)) {
         let mut st = self.st.borrow_mut();
-        for (a, b) in st.boxes.iter_mut() {
-            for (p, (mails, _)) in b.lists.iter_mut() {
-                if keys.iter().any(|k| k.account == *a && k.path == *p) {
-                    for m in Arc::make_mut(mails) {
-                        if keys.contains(&Key { account: a.clone(), path: p.clone(), uid: m.uid }) {
-                            f(m);
-                        }
-                    }
-                }
+        let mut groups: HashMap<(&str, &str), HashSet<u32>> = HashMap::new();
+        for k in keys {
+            groups.entry((&k.account, &k.path)).or_default().insert(k.uid);
+        }
+        for ((account, path), uids) in groups {
+            if let Some((mails, _)) = st.boxes.get_mut(account).and_then(|b| b.lists.get_mut(path)) {
+                Arc::make_mut(mails).iter_mut().filter(|m| uids.contains(&m.uid)).for_each(&f);
             }
         }
     }
@@ -1254,25 +1301,37 @@ impl App {
                 self.show_actions();
                 return;
             };
-            if st.shown.as_ref().is_some_and(|s| s.key == key) {
+            let whole = st.bodies.iter().any(|(k, _, partial)| *k == key && !partial);
+            if st.shown.as_ref().is_some_and(|s| s.key == key && !(s.partial && whole)) {
                 drop(st);
                 self.place_html();
                 self.ui.set_message_shown(true);
                 self.show_actions();
                 return;
             }
-            let raw = st.bodies.iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone());
-            let seen = st.items.iter().find(|i| i.key == key).is_none_or(|i| i.mail.seen);
+            let mut raw = st.bodies.iter().find(|(k, ..)| *k == key).map(|(_, r, p)| (r.clone(), *p));
+            let at = st.items.iter().position(|i| i.key == key);
+            let seen = at.is_none_or(|i| st.items[i].mail.seen);
             let b = st.boxes.get(&key.account);
             let draft = b.is_some_and(|b| b.folders.iter().any(|f| f.path == key.path && f.kind == Kind::Drafts));
             if raw.is_none()
                 && let Some(b) = b
             {
-                b.engine.send(Cmd::Read(key.path.clone(), key.uid));
+                raw = b.engine.body(&key.path, key.uid).map(|r| (r, false));
+                if raw.is_none() {
+                    let size = at.map_or(0, |i| st.items[i].mail.size);
+                    b.engine.send(Cmd::Read { path: key.path.clone(), uid: key.uid, size });
+                }
+            }
+            // The neighbours are likely next.
+            if let (Some(at), Some(b)) = (at, b) {
+                let near = st.items[at.saturating_sub(2)..].iter().take(8).filter(|i| i.key.account == key.account && i.key.path == key.path);
+                let mails = near.map(|i| (i.mail.uid, i.mail.size)).collect();
+                b.engine.send(Cmd::Ahead { path: key.path.clone(), mails });
             }
             (key, raw, seen, draft)
         };
-        let Some(raw) = raw else {
+        let Some((raw, partial)) = raw else {
             self.leave_html(None);
             self.st.borrow_mut().shown = None;
             self.ui.set_message_shown(false);
@@ -1296,8 +1355,10 @@ impl App {
                 text: StyledText::from_markdown(&b.markdown).unwrap_or_else(|_| StyledText::from_plain_text(&b.plain)),
             })
             .collect();
+        // Cut in the middle, an attachment cannot be saved.
+        let listed = if partial { &[][..] } else { &mail.attachments[..] };
         let files: Vec<FileRow> =
-            mail.attachments.iter().map(|a| FileRow { name: a.name.as_str().into(), size: size(a.size).into() }).collect();
+            listed.iter().map(|a| FileRow { name: a.name.as_str().into(), size: size(a.size).into() }).collect();
         let from = mail.from.first().cloned().unwrap_or_default();
         let ui = &self.ui;
         ui.set_subject(if mail.subject.is_empty() { "(no subject)".into() } else { mail.subject.as_str().into() });
@@ -1307,13 +1368,18 @@ impl App {
         ui.set_cc(people(&mail.cc).into());
         ui.set_date(long_date(mail.date).into());
         ui.set_draft(draft);
-        ui.set_has_html(mail.html.is_some());
+        ui.set_has_html(mail.html.is_some() && !partial);
         self.close_html();
-        ui.set_blocks(ModelRc::new(VecModel::from(blocks)));
+        // The rest of a large message has arrived: whoever reads it keeps their place.
+        let same = self.st.borrow().shown.as_ref().is_some_and(|s| s.key == key && s.rich.plain() == rich.plain());
+        if !same {
+            ui.set_blocks(ModelRc::new(VecModel::from(blocks)));
+            ui.invoke_reader_to_top();
+        }
         ui.set_files(ModelRc::new(VecModel::from(files)));
-        ui.invoke_reader_to_top();
+        ui.set_loading_files(partial);
         ui.set_message_shown(true);
-        self.st.borrow_mut().shown = Some(Shown { key: key.clone(), mail, rich, raw });
+        self.st.borrow_mut().shown = Some(Shown { key: key.clone(), mail, rich, raw, partial });
         self.show_actions();
         if !seen {
             if let Some(b) = self.st.borrow().boxes.get(&key.account) {
@@ -1400,7 +1466,19 @@ impl App {
         self.compose(mail, Some(origin), true);
     }
 
+    /// Half a message must not be sent on.
+    fn still_loading(&self) -> bool {
+        let partial = self.st.borrow().shown.as_ref().is_some_and(|s| s.partial);
+        if partial {
+            self.status("The attachments are still loading, try again in a moment", false);
+        }
+        partial
+    }
+
     fn forward(self: &Rc<Self>) {
+        if self.still_loading() {
+            return;
+        }
         let (mail, origin) = {
             let st = self.st.borrow();
             let Some(s) = &st.shown else { return };
@@ -1411,6 +1489,9 @@ impl App {
     }
 
     fn edit_draft(self: &Rc<Self>) {
+        if self.still_loading() {
+            return;
+        }
         let (mail, origin) = {
             let st = self.st.borrow();
             let Some(s) = &st.shown else { return };

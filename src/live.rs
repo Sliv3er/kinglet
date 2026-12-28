@@ -1,6 +1,7 @@
 //! Tests of the engine against the mail server in `devserver`. They need its Python
 //! environment and free ports, so they only run on request: cargo test live -- --ignored
 
+use crate::autoconfig::Sure;
 use crate::filters::tests::{filter, term};
 use crate::filters::{Action, Field, Filter, Lists, Matching, Op, When};
 use crate::imap::{Emit, Engine};
@@ -20,6 +21,10 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> TestServer {
+        TestServer::with(&[])
+    }
+
+    fn with(options: &[&str]) -> TestServer {
         let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("devserver");
         // Safety: only one of these tests runs at a time, and nothing else reads the environment now.
@@ -29,6 +34,7 @@ impl TestServer {
         let mut child = Command::new(dir.join(".venv/Scripts/python.exe"))
             .arg(dir.join("server.py"))
             .arg("--until-stdin-closes")
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -92,7 +98,7 @@ impl Box_ {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             let e = self.events.recv_timeout(left).unwrap_or_else(|_| panic!("no answer: {what}"));
-            if let Event::Failed(t) | Event::Undone { error: t, .. } = &e {
+            if let Event::Failed(t) | Event::Undone { error: t, .. } | Event::Unreadable { error: t, .. } = &e {
                 if let Some(v) = pick(&e) {
                     return v;
                 }
@@ -141,23 +147,24 @@ fn live_mailbox() {
     let labels: Vec<_> = folders.iter().map(|f| format!("{}{}", "-".repeat(f.depth), f.label)).collect();
     assert_eq!(labels, ["Inbox", "Drafts", "Sent", "Archive", "Trash", "Reçus", "Work", "-Invoices"]);
 
-    // The first page, then the rest.
+    // What fits on the screen comes first, the rest follows by itself.
     let (mails, more) = sara.list("INBOX");
-    assert_eq!(mails.len(), 100);
-    assert!(more);
+    assert!(mails.len() == 25 && more);
     assert_eq!(mails[0].from.name, "Nour Trabelsi");
     assert!(mails[0].flagged && !mails[0].seen);
     assert_eq!(mails[1].subject, "Réunion déplacée à jeudi – salle n° 4");
     assert!(mails[1].attachment && !mails[0].attachment);
     assert!(mails.windows(2).all(|w| w[0].date >= w[1].date));
-    sara.engine.send(Cmd::Older("INBOX".into()));
-    let (all, more) = sara.list("INBOX");
-    assert!(!more && all.len() > 130, "{}", all.len());
+    let all = sara.wait("the whole inbox", |e| match e {
+        Event::List { path, mails, more: false } if path == "INBOX" => Some(mails.clone()),
+        _ => None,
+    });
+    assert!(all.len() > 130, "{}", all.len());
     let total = all.len();
 
     // Reading brings the attachments, and does not mark the message as read by itself.
     let meeting = mails[1].uid;
-    sara.engine.send(Cmd::Read("INBOX".into(), meeting));
+    sara.engine.send(Cmd::Read { path: "INBOX".into(), uid: meeting, size: 0 });
     let raw = sara.wait("body", |e| match e {
         Event::Body { uid, raw, .. } if *uid == meeting => Some(raw.clone()),
         _ => None,
@@ -411,8 +418,8 @@ fn live_wrong_password_and_lost_server() {
     eprintln!("{text}");
     assert!(text.contains("refused the name or password"));
 
-    assert!(rt.block_on(crate::imap::test(&account("sara", 1143), "demopass")).is_ok());
-    assert!(rt.block_on(crate::imap::test(&account("sara", 1143), "wrong")).is_err());
+    assert!(rt.block_on(crate::imap::settle(&account("sara", 1143), "demopass", false)).unwrap().1.is_none());
+    assert!(rt.block_on(crate::imap::settle(&account("sara", 1143), "wrong", true)).is_err());
 
     // The server goes away and comes back: the engine recovers without help.
     let sara = Box_::open(&rt, account("sara", 1143), "demopass");
@@ -443,16 +450,129 @@ fn live_wrong_password_and_lost_server() {
 #[test]
 #[ignore]
 fn live_internet() {
-    let _ = crate::imap::crypto().install_default();
+    let _ = crate::net::crypto().install_default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
     let start = Instant::now();
-    let gmail = crate::autoconfig::lookup("someone@gmail.com").unwrap();
-    assert!(gmail.known && start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let gmail = rt.block_on(crate::autoconfig::lookup("someone@gmail.com")).unwrap();
+    assert!(gmail.sure == Sure::Known && start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     assert_eq!(gmail.imap, Server::new("imap.gmail.com", 993, Security::Tls));
-    let guess = crate::autoconfig::lookup("someone@example.test").unwrap();
-    assert!(!guess.known);
+    let guess = rt.block_on(crate::autoconfig::lookup("someone@example.test")).unwrap();
+    assert_eq!(guess.sure, Sure::Guess);
     // A domain of its own whose mail is at Google, known from its mail records only.
-    let hosted = crate::autoconfig::lookup("someone@anthropic.com").unwrap();
-    assert!(hosted.known);
+    let hosted = rt.block_on(crate::autoconfig::lookup("someone@anthropic.com")).unwrap();
+    assert_eq!(hosted.sure, Sure::Known);
     assert_eq!((hosted.imap.host.as_str(), hosted.user.as_str()), ("imap.gmail.com", "someone@anthropic.com"));
-    assert!(crate::autoconfig::lookup("someone@outlook.com").unwrap().web_only);
+    assert!(rt.block_on(crate::autoconfig::lookup("someone@outlook.com")).unwrap().web_only);
+}
+
+/// Every server name Kinglet knows by heart for 1&1 and IONOS really is one, with a valid
+/// certificate. Nobody signs in.
+#[test]
+#[ignore]
+fn live_ionos() {
+    let _ = crate::net::crypto().install_default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let all = ["de", "com", "co.uk", "fr", "es", "it", "mx"].map(|c| async move {
+            let start = Instant::now();
+            let imap = Server::new(&format!("imap.ionos.{c}"), 993, Security::Tls);
+            assert!(crate::net::greets(&imap, true).await, "{imap:?}");
+            let took = start.elapsed().as_millis();
+            for (port, security) in [(465, Security::Tls), (587, Security::StartTls)] {
+                let smtp = Server::new(&format!("smtp.ionos.{c}"), port, security);
+                assert!(crate::smtp::hello(&smtp).await.unwrap(), "{smtp:?}");
+            }
+            println!("ionos.{c}: greeting after {took} ms");
+        });
+        futures::future::join_all(all).await;
+    });
+}
+
+/// What Kinglet finds for the domains in KINGLET_DOMAINS, separated by commas.
+#[test]
+#[ignore]
+fn live_domains() {
+    let _ = crate::net::crypto().install_default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for d in std::env::var("KINGLET_DOMAINS").unwrap_or_default().split(',').filter(|d| !d.is_empty()) {
+        let start = Instant::now();
+        let f = rt.block_on(crate::autoconfig::lookup(&format!("info@{d}"))).unwrap();
+        let ms = start.elapsed().as_millis();
+        println!("{d}: {:?} in {ms} ms, {}:{} and {}:{}", f.sure, f.imap.host, f.imap.port, f.smtp.host, f.smtp.port);
+    }
+}
+
+/// How long the user waits with a distant server and a full mailbox. Prints the times.
+#[test]
+#[ignore]
+fn live_speed() {
+    let _server = TestServer::with(&["--slow"]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start = Instant::now();
+    let since = |t: Instant| t.elapsed().as_millis();
+    let sara = Box_::open(&rt, account("sara", 2143), "demopass");
+    let (mut folders, mut inbox) = (None, None);
+    let mails = sara.wait("folders and inbox", |e| {
+        match e {
+            Event::Folders(_) => _ = folders.get_or_insert(since(start)),
+            Event::List { path, mails, .. } if path == "INBOX" => {
+                inbox.get_or_insert(since(start));
+                if folders.is_some() {
+                    return Some(mails.clone());
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+    // Everything below is what the window does, step by step.
+    println!("first start: folders {} ms, inbox {} ms, {} messages", folders.unwrap(), inbox.unwrap(), mails.len());
+    let open = |b: &Box_, path: &str| {
+        let t = Instant::now();
+        let kept = b.engine.list(path);
+        let shown = kept.is_some().then(|| since(t));
+        b.engine.send(Cmd::Refresh(path.into()));
+        let n = b.list(path).0.len();
+        println!("open {path}: {} ms, up to date after {} ms, {n} messages", shown.unwrap_or(since(t)), since(t));
+        shown
+    };
+    let read = |b: &Box_, what: &str, uid: u32, size: u32| {
+        let t = Instant::now();
+        if b.engine.body("INBOX", uid).is_none() {
+            b.engine.send(Cmd::Read { path: "INBOX".into(), uid, size });
+            b.wait(what, |e| matches!(e, Event::Body { uid: u, .. } if *u == uid).then_some(()));
+        }
+        println!("read {what}: {} ms", since(t));
+        since(t)
+    };
+    open(&sara, "Client07");
+    read(&sara, "newest", mails[0].uid, 0);
+    read(&sara, "next", mails[1].uid, 0);
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(open(&sara, "Client30").is_some_and(|ms| ms < 50), "loaded ahead");
+    assert!(read(&sara, "third, after a rest", mails[2].uid, 0) < 50, "loaded ahead");
+    // 1.5 MB of attachment: the text does not wait for it.
+    sara.engine.send(Cmd::Refresh("INBOX".into()));
+    let large = sara.wait("a large message", |e| match e {
+        Event::List { path, mails, .. } if path == "INBOX" => mails.iter().find(|m| m.size > 1_000_000).cloned(),
+        _ => None,
+    });
+    let t = Instant::now();
+    sara.engine.send(Cmd::Read { path: "INBOX".into(), uid: large.uid, size: large.size });
+    let text = sara.wait("its text", |e| matches!(e, Event::Body { partial: true, .. }).then(|| since(t)));
+    let raw = sara.wait("all of it", |e| match e {
+        Event::Body { partial: false, raw, .. } => Some(raw.clone()),
+        _ => None,
+    });
+    println!("read 1.5 MB: text {text} ms, complete {} ms", since(t));
+    assert_eq!(crate::mime::attachment(&raw, 0).unwrap().len(), 1_500_000);
+    drop(sara);
+    std::thread::sleep(Duration::from_secs(1));
+    let start = Instant::now();
+    let sara = Box_::open(&rt, account("sara", 2143), "demopass");
+    let n = sara.engine.list("INBOX").unwrap().0.len();
+    let shown = since(start);
+    assert!(shown < 200, "{shown}");
+    sara.list("INBOX");
+    println!("second start: {n} messages after {shown} ms, up to date after {} ms", since(start));
 }

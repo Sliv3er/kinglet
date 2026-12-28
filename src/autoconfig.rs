@@ -1,26 +1,65 @@
-//! Server settings from an address, found the way Thunderbird does it: Mozilla's provider
-//! database, the settings the domain publishes itself, and the provider behind its mail records.
-//! What is left is a guess, tried with a connection. Only the domain leaves this computer, never
-//! the full address.
+//! Server settings from an address. Like Thunderbird: Mozilla's provider database, the settings
+//! the domain publishes itself, and the provider behind its mail records. What is left are the
+//! usual names, tried with a real connection. Only the domain leaves this computer, never the
+//! full address.
 
 use crate::model::{Security, Server};
+use crate::net;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use quick_xml::events::Event;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::thread;
 use std::time::Duration;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sure {
+    /// From the provider, or from a list that names it.
+    Known,
+    /// A mail server of the user's own domain that answered, with a valid certificate.
+    Answered,
+    /// A server of someone else that answered. The user decides whether it is theirs.
+    Foreign,
+    /// Only a name that would be usual. Nothing answered there.
+    Guess,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub imap: Server,
     pub smtp: Server,
     pub user: String,
-    /// False when the servers are only a guess from the domain name.
-    pub known: bool,
+    pub sure: Sure,
     /// The provider only takes a sign-in through its web page, which Kinglet does not have.
     pub web_only: bool,
 }
 
-pub fn lookup(email: &str) -> Option<Found> {
+/// 1&1 and IONOS, today one company. Their customers use domains of their own, which only the
+/// mail records give away, and Mozilla's database knows just the oldest of these names.
+const IONOS: [(&str, &[&str]); 7] = [
+    ("de", &["ionos.de", "1und1.de", "1and1.de", "kundenserver.de", "schlund.de", "ionos.at", "1and1.at", "1und1.at"]),
+    ("com", &["ionos.com", "1and1.com", "perfora.net", "ionos.ca", "1and1.ca"]),
+    ("co.uk", &["ionos.co.uk", "1and1.co.uk"]),
+    ("fr", &["ionos.fr", "1and1.fr"]),
+    ("es", &["ionos.es", "1and1.es"]),
+    ("it", &["ionos.it", "1and1.it"]),
+    ("mx", &["ionos.mx", "1and1.mx"]),
+];
+
+/// The provider of a mail server or of an address at the provider itself.
+fn ionos(host: &str, email: &str) -> Option<Found> {
+    let below = |d: &&str| host == *d || host.strip_suffix(*d).is_some_and(|h| h.ends_with('.'));
+    let (country, _) = IONOS.iter().find(|(_, names)| names.iter().any(|n| below(&n)))?;
+    Some(Found {
+        imap: Server::new(&format!("imap.ionos.{country}"), 993, Security::Tls),
+        smtp: Server::new(&format!("smtp.ionos.{country}"), 465, Security::Tls),
+        user: email.into(),
+        sure: Sure::Known,
+        web_only: false,
+    })
+}
+
+pub async fn lookup(email: &str) -> Option<Found> {
     let (_, domain) = email.rsplit_once('@')?;
     let domain = domain.trim().to_ascii_lowercase();
     if domain.is_empty() || !domain.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) {
@@ -32,34 +71,90 @@ pub fn lookup(email: &str) -> Option<Found> {
         .tls_config(tls)
         .build()
         .into();
-    let ask = |url: String| {
-        let xml = agent.get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_string().ok())?;
-        parse(&xml, email)
+    let ask = {
+        let email = email.to_string();
+        move |url: String| {
+            let xml = agent.get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_string().ok())?;
+            parse(&xml, &email)
+        }
     };
-    let database = |domain: &str| ask(format!("https://autoconfig.thunderbird.net/v1.1/{domain}"));
-    if let Some(f) = database(&domain) {
+    let database = |domain: &str| format!("https://autoconfig.thunderbird.net/v1.1/{domain}");
+    // Everything starts at once and the most trusted answer wins.
+    let (a, d) = (ask.clone(), database(&domain));
+    let listed = spawn_blocking(move || a(d));
+    let d = domain.clone();
+    let record = spawn_blocking(move || mail_server(&d));
+    let own = [
+        format!("https://autoconfig.{domain}/mail/config-v1.1.xml"),
+        format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
+    ]
+    .map(|url| {
+        let a = ask.clone();
+        spawn_blocking(move || a(url))
+    });
+    let own = async {
+        for t in own {
+            if let Ok(Some(f)) = t.await {
+                return Some(f);
+            }
+        }
+        None
+    };
+    tokio::pin!(own);
+    let record = timeout(Duration::from_secs(5), record).await.ok().and_then(|r| r.ok()).flatten();
+    if let Some(f) = ionos(&domain, email).or_else(|| ionos(record.as_deref()?, email)) {
         return Some(f);
     }
-    // The others at once, the most trusted answer wins.
-    thread::scope(|s| {
-        let own = [
-            format!("https://autoconfig.{domain}/mail/config-v1.1.xml"),
-            format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
-        ]
-        .map(|url| s.spawn(|| ask(url)));
-        let provider = s.spawn(|| parents(&mail_server(&domain)?).iter().find_map(|d| database(d)));
-        let guess = s.spawn(|| guess(email, &domain));
-        own.into_iter()
-            .find_map(|t| t.join().ok()?)
-            .or_else(|| provider.join().ok()?)
-            .or_else(|| guess.join().ok())
-    })
+    if let Ok(Some(f)) = listed.await {
+        return Some(f);
+    }
+    let behind = async {
+        let parents = record.as_deref().map(parents).unwrap_or_default();
+        let tries: Vec<_> = parents
+            .iter()
+            .map(|p| {
+                let (a, d) = (ask.clone(), database(p));
+                spawn_blocking(move || a(d))
+            })
+            .collect();
+        for t in tries {
+            if let Ok(Some(f)) = t.await {
+                return Some(f);
+            }
+        }
+        None
+    };
+    // What the domain says itself counts more, but a web server that hangs must not hold it up.
+    const GRACE: Duration = Duration::from_millis(1500);
+    let search = async {
+        // Not started at once: most addresses have been found by now.
+        self::search(email, &domain, record.as_deref()).await
+    };
+    let (behind, found) = {
+        tokio::pin!(behind, search);
+        tokio::select! {
+            b = &mut behind => match b {
+                Some(b) => (Some(b), None),
+                None => (None, Some(search.await)),
+            },
+            f = &mut search => (behind.await, Some(f)),
+        }
+    };
+    if let Some(f) = timeout(GRACE, &mut own).await.ok().flatten() {
+        return Some(f);
+    }
+    behind.or(found)
 }
 
 /// The domains a mail server can belong to: aspmx.l.google.com, l.google.com, google.com.
 fn parents(host: &str) -> Vec<String> {
     let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
-    (0..labels.len().saturating_sub(1)).map(|i| labels[i..].join(".")).collect()
+    let all = (0..labels.len().saturating_sub(1)).map(|i| labels[i..].join("."));
+    // Not co.uk and the like, which belong to nobody.
+    let public = |d: &str| {
+        d.split_once('.').is_some_and(|(a, b)| b.len() == 2 && !b.contains('.') && matches!(a, "co" | "com" | "net" | "org" | "ac" | "gov" | "edu" | "or" | "ne"))
+    };
+    all.filter(|d| !public(d)).collect()
 }
 
 /// The first server that receives the mail of a domain, from its MX records.
@@ -91,31 +186,57 @@ fn mail_server(domain: &str) -> Option<String> {
     }
 }
 
-/// The usual names and ports, the first that answers. Nothing is sent to them.
-fn guess(email: &str, domain: &str) -> Found {
-    let pick = |names: [&str; 3], ports: &[(u16, Security)]| {
-        let all: Vec<Server> = ports
-            .iter()
-            .flat_map(|(port, security)| names.map(|n| Server::new(&format!("{n}{domain}"), *port, *security)))
-            .collect();
-        let open = thread::scope(|s| {
-            let tries: Vec<_> = all.iter().map(|x| s.spawn(|| answers(&x.host, x.port))).collect();
-            tries.into_iter().map(|t| t.join().unwrap_or(false)).position(|open| open)
-        });
-        all[open.unwrap_or(0)].clone()
+/// Tries the usual names at the domain itself and at whoever receives its mail. Nothing but a
+/// connection is sent.
+async fn search(email: &str, domain: &str, record: Option<&str>) -> Found {
+    let mut hosts: Vec<String> = [format!("imap.{domain}"), format!("mail.{domain}"), domain.to_string()].into();
+    let mut send: Vec<String> = [format!("smtp.{domain}"), format!("mail.{domain}"), domain.to_string()].into();
+    if let Some(r) = record {
+        for p in parents(r) {
+            hosts.extend([format!("imap.{p}"), format!("mail.{p}")]);
+            send.extend([format!("smtp.{p}"), format!("mail.{p}")]);
+        }
+        hosts.push(r.trim_end_matches('.').into());
+        send.push(r.trim_end_matches('.').into());
+    }
+    // The best name wins. The others get a moment once one has answered, names that lead nowhere
+    // would take seconds.
+    let first = async |hosts: &[String], ports: [(u16, Security); 2], receives: bool| -> Option<Server> {
+        let all: Vec<Server> = ports.iter().flat_map(|(p, s)| hosts.iter().map(|h| Server::new(h, *p, *s))).collect();
+        let mut tries: FuturesUnordered<_> = all.iter().enumerate().map(|(i, s)| async move { (i, net::greets(s, receives).await) }).collect();
+        let mut best: Option<usize> = None;
+        loop {
+            let next = match best {
+                None => tries.next().await,
+                Some(0) => None,
+                Some(_) => timeout(Duration::from_millis(700), tries.next()).await.ok().flatten(),
+            };
+            match next {
+                Some((i, true)) => best = Some(best.map_or(i, |b| b.min(i))),
+                Some(_) => {}
+                None => return best.map(|i| all[i].clone()),
+            }
+        }
     };
+    let (imap, smtp) = tokio::join!(
+        first(&hosts, [(993, Security::Tls), (143, Security::StartTls)], true),
+        first(&send, [(465, Security::Tls), (587, Security::StartTls)], false),
+    );
+    let mine = |s: &Server| s.host == domain || s.host.ends_with(&format!(".{domain}"));
+    let sure = match (&imap, &smtp) {
+        (Some(i), Some(s)) if mine(i) && mine(s) => Sure::Answered,
+        (Some(_), _) => Sure::Foreign,
+        _ => Sure::Guess,
+    };
+    // Providers use one name for both directions more often than not.
+    let beside = imap.as_ref().map(|i| i.host.replacen("imap.", "smtp.", 1)).unwrap_or(format!("smtp.{domain}"));
     Found {
-        imap: pick(["imap.", "mail.", ""], &[(993, Security::Tls), (143, Security::StartTls)]),
-        smtp: pick(["smtp.", "mail.", ""], &[(465, Security::Tls), (587, Security::StartTls)]),
+        imap: imap.unwrap_or_else(|| Server::new(&hosts[0], 993, Security::Tls)),
+        smtp: smtp.unwrap_or_else(|| Server::new(&beside, 465, Security::Tls)),
         user: email.into(),
-        known: false,
+        sure,
         web_only: false,
     }
-}
-
-fn answers(host: &str, port: u16) -> bool {
-    let Ok(addresses) = (host, port).to_socket_addrs() else { return false };
-    addresses.take(2).any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
 }
 
 fn parse(xml: &str, email: &str) -> Option<Found> {
@@ -184,7 +305,7 @@ fn parse(xml: &str, email: &str) -> Option<Found> {
     }
     let (imap, user) = imap?;
     let user = if user.is_empty() { email.into() } else { user };
-    Some(Found { imap, smtp: smtp?, user, known: true, web_only })
+    Some(Found { imap, smtp: smtp?, user, sure: Sure::Known, web_only })
 }
 
 #[cfg(test)]
@@ -212,6 +333,22 @@ mod tests {
     #[test]
     fn provider_of_a_mail_server() {
         assert_eq!(parents("aspmx.l.google.com."), ["aspmx.l.google.com", "l.google.com", "google.com"]);
+        assert_eq!(parents("mx.a.co.uk"), ["mx.a.co.uk", "a.co.uk"]);
         assert!(parents("localhost").is_empty());
+    }
+
+    #[test]
+    fn customers_of_1und1() {
+        for (record, imap) in [
+            ("mx00.ionos.de", "imap.ionos.de"),
+            ("mx01.kundenserver.de", "imap.ionos.de"),
+            ("mx00.1and1.co.uk", "imap.ionos.co.uk"),
+            ("mx01.1and1.com", "imap.ionos.com"),
+            ("mx00.ionos.fr", "imap.ionos.fr"),
+        ] {
+            let f = ionos(record, "info@my-shop.example").unwrap();
+            assert_eq!((f.imap.host.as_str(), f.user.as_str()), (imap, "info@my-shop.example"));
+        }
+        assert!(ionos("mx.notionos.de", "a@b.c").is_none() && ionos("ionos.de.evil.example", "a@b.c").is_none());
     }
 }

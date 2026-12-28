@@ -3,31 +3,31 @@
 
 use crate::filters::{Action, Facts, Filter, Shared, When};
 use crate::model::*;
+use crate::net::{self, Stream};
+use crate::reader::{Ask, Reader};
+use crate::store::Store;
 use crate::{config, mime, smtp, utf7};
 use anyhow::{Context, Result, anyhow, bail};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Flag as ImapFlag, Mailbox, NameAttribute};
 use async_imap::{Client, Session};
 use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::{ClientConfig, crypto::CryptoProvider, pki_types::ServerName};
 
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> Stream for T {}
-type Conn = Session<Box<dyn Stream>>;
+pub type Conn = Session<Box<dyn Stream>>;
 
 /// Messages fetched at a time.
 pub const PAGE: u32 = 100;
+/// So many messages of a folder come in by themselves.
+const FILL: usize = 1500;
 const SHORT: Duration = Duration::from_secs(20);
-const NORMAL: Duration = Duration::from_secs(60);
-const LONG: Duration = Duration::from_secs(300);
+pub const NORMAL: Duration = Duration::from_secs(60);
+pub const LONG: Duration = Duration::from_secs(300);
 /// Between two runs of the periodic filters.
 const PERIOD: Duration = Duration::from_secs(600);
 
@@ -35,7 +35,7 @@ pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// The server said no to the name or password.
 #[derive(Debug)]
-struct Refused(String);
+pub struct Refused(String);
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -43,7 +43,7 @@ impl std::fmt::Display for Refused {
 }
 impl std::error::Error for Refused {}
 
-async fn within<T, E: Into<anyhow::Error>>(limit: Duration, f: impl Future<Output = Result<T, E>>) -> Result<T> {
+pub async fn within<T, E: Into<anyhow::Error>>(limit: Duration, f: impl Future<Output = Result<T, E>>) -> Result<T> {
     match timeout(limit, f).await {
         Ok(r) => r.map_err(Into::into),
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server stopped answering").into()),
@@ -51,7 +51,7 @@ async fn within<T, E: Into<anyhow::Error>>(limit: Duration, f: impl Future<Outpu
 }
 
 /// True when the connection can still be used after this error: the server only said no.
-fn harmless(e: &anyhow::Error) -> bool {
+pub fn harmless(e: &anyhow::Error) -> bool {
     use async_imap::error::Error::*;
     match e.downcast_ref::<async_imap::error::Error>() {
         Some(e) => matches!(e, No(_) | Bad(_) | Validate(_) | Append),
@@ -59,58 +59,65 @@ fn harmless(e: &anyhow::Error) -> bool {
     }
 }
 
-/// The one cryptography library of the program. It is marked as deprecated only because it
-/// lacks key exchanges against quantum computers, which mail servers hardly offer yet.
-#[allow(deprecated)]
-pub fn crypto() -> CryptoProvider {
-    tokio_rustls::rustls::crypto::ring::default_provider()
-}
-
-pub async fn connect(account: &Account, password: &str) -> Result<(Conn, Caps)> {
-    let server = &account.imap;
+/// Connects up to the greeting. The password is not needed yet.
+async fn reach(server: &Server) -> Result<Client<Box<dyn Stream>>> {
     server.check()?;
     let host = server.host.as_str();
-    let unreachable = || format!("Cannot reach {host}");
-    let tcp = within(SHORT, TcpStream::connect((host, server.port))).await.with_context(unreachable)?;
-    tcp.set_nodelay(true).ok();
-    let tls = async |tcp: Box<dyn Stream>| -> Result<Box<dyn Stream>> {
-        use rustls_platform_verifier::BuilderVerifierExt;
-        let config = ClientConfig::builder_with_provider(Arc::new(crypto()))
-            .with_safe_default_protocol_versions()?
-            .with_platform_verifier()?
-            .with_no_client_auth();
-        let name = ServerName::try_from(host.to_string()).with_context(unreachable)?;
-        let stream = within(SHORT, TlsConnector::from(Arc::new(config)).connect(name, tcp)).await;
-        let stream: Box<dyn Stream> = Box::new(stream.with_context(|| format!("No secure connection to {host}"))?);
-        Ok(stream)
-    };
     let greeting = async |client: &mut Client<Box<dyn Stream>>| -> Result<()> {
-        within(SHORT, client.read_response()).await.with_context(unreachable)?.with_context(unreachable)?;
+        let hello = within(SHORT, client.read_response()).await.with_context(|| format!("{host} stopped answering"))?;
+        hello.with_context(|| format!("{host} closed the connection"))?;
         Ok(())
     };
-    let client = match server.security {
+    let plain: Box<dyn Stream> = Box::new(net::dial(host, server.port).await?);
+    Ok(match server.security {
         Security::Tls => {
-            let mut c = Client::new(tls(Box::new(tcp)).await?);
+            let mut c = Client::new(net::secure(host, plain).await?);
             greeting(&mut c).await?;
             c
         }
         Security::StartTls => {
-            let mut c = Client::new(Box::new(tcp) as Box<dyn Stream>);
+            let mut c = Client::new(plain);
             greeting(&mut c).await?;
             within(SHORT, c.run_command_and_check_ok("STARTTLS", None)).await?;
-            Client::new(tls(c.into_inner()).await?)
+            Client::new(net::secure(host, c.into_inner()).await?)
         }
         Security::None => {
-            let mut c = Client::new(Box::new(tcp) as Box<dyn Stream>);
+            let mut c = Client::new(plain);
             greeting(&mut c).await?;
             c
         }
-    };
+    })
+}
+
+/// Hands over name and password in UTF-8, which `LOGIN` has no way to say.
+struct Plain(Option<String>);
+impl async_imap::Authenticator for Plain {
+    type Response = String;
+    fn process(&mut self, _: &[u8]) -> String {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+/// `known` are the abilities of the server from an earlier time, which saves asking again.
+pub async fn connect(account: &Account, password: &str, known: Option<Caps>) -> Result<(Conn, Caps)> {
+    let host = account.imap.host.as_str();
+    let client = reach(&account.imap).await?;
     // Google shows app passwords in groups of four, the spaces are not part of them.
     let password = if account.is_gmail() { password.replace(char::is_whitespace, "") } else { password.into() };
-    match timeout(SHORT, client.login(&account.user, &password)).await {
-        Ok(Ok(mut session)) => {
-            let caps = Caps::read(&mut session).await?;
+    let sign_in = async {
+        if password.is_ascii() && account.user.is_ascii() {
+            return client.login_with_capabilities(&account.user, &password).await;
+        }
+        let both = Plain(Some(format!("\0{}\0{password}", account.user)));
+        client.authenticate("PLAIN", both).await.map(|s| (s, None))
+    };
+    match timeout(SHORT, sign_in).await {
+        Ok(Ok((mut session, told))) => {
+            let caps = match (told, known) {
+                (Some(c), _) => Caps::of(&c),
+                (None, Some(c)) => c,
+                (None, None) => Caps::of(&within(SHORT, session.capabilities()).await?),
+            };
             return Ok((session, caps));
         }
         Ok(Err((e, client))) => {
@@ -130,6 +137,9 @@ fn refusal(account: &Account, text: &str) -> String {
     if account.is_gmail() {
         return "Gmail refused the password. It needs an app password, not your Google password".into();
     }
+    if account.imap.host.starts_with("imap.ionos.") || account.imap.host.contains("1und1") {
+        return "1&1 / IONOS refused the password. Use the one of this mailbox, not the one of the customer account".into();
+    }
     // `code: None, info: Some("...")` is how the crate spells the answer of the server.
     let said = text.split("info: Some(\"").nth(1).and_then(|t| t.split("\")").next()).unwrap_or(text);
     let said = said.trim();
@@ -142,37 +152,50 @@ fn refusal(account: &Account, text: &str) -> String {
     format!("{} refused the name or password: {said}", account.imap.host)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Caps {
     idle: bool,
     moves: bool,
     uidplus: bool,
+    pub list_status: bool,
 }
 
 impl Caps {
-    async fn read(session: &mut Conn) -> Result<Caps> {
-        let c = within(SHORT, session.capabilities()).await?;
-        Ok(Caps { idle: c.has_str("IDLE"), moves: c.has_str("MOVE"), uidplus: c.has_str("UIDPLUS") })
+    fn of(c: &async_imap::types::Capabilities) -> Caps {
+        Caps { idle: c.has_str("IDLE"), moves: c.has_str("MOVE"), uidplus: c.has_str("UIDPLUS"), list_status: c.has_str("LIST-STATUS") }
     }
 }
 
-enum Job {
+pub enum Job {
     Cmd(Cmd),
     /// The SMTP server took the message, what follows is filing.
     Sent { ticket: u32, raw: Vec<u8>, mail: Box<Outgoing> },
     /// Filters for a sent message, once its copy with this Message-ID is in the Sent folder.
     AfterSending { id: String, tries: u32 },
+    /// Brings the folder on screen up to date, whichever it is by then.
+    Again,
+    /// The reader counted the unread messages.
+    Counted(Vec<(String, u32)>),
 }
 
-/// A running account. Dropping it closes both connections.
+/// A running account. Dropping it closes its connections.
 pub struct Engine {
     tx: mpsc::UnboundedSender<Job>,
+    reader: mpsc::UnboundedSender<Ask>,
+    store: Option<Arc<Store>>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 
 impl Engine {
     pub fn start(rt: &tokio::runtime::Handle, account: Account, password: String, filters: Shared, emit: Emit) -> Engine {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (reader, asks) = mpsc::unbounded_channel();
+        let store = Store::open(&account.id);
+        // What is known from last time is on screen before the first connection.
+        let folders = store.as_ref().map(|s| s.folders()).unwrap_or_default();
+        if !folders.is_empty() {
+            emit(Event::Folders(folders.clone()));
+        }
         let worker = Worker {
             mark: config::mark(&account.id),
             known: None,
@@ -180,27 +203,50 @@ impl Engine {
             filters,
             account: account.clone(),
             password: password.clone(),
-            emit,
+            emit: emit.clone(),
             tx: tx.clone(),
+            reader: reader.clone(),
+            store: store.clone(),
             session: None,
             caps: Caps::default(),
             used: Instant::now(),
             refused: None,
             selected: None,
-            folders: Vec::new(),
+            folders,
             open: HashMap::new(),
             current: None,
         };
-        let idle = watch_inbox(account, password, tx.clone());
-        let tasks = vec![rt.spawn(worker.run(rx)).abort_handle(), rt.spawn(idle).abort_handle()];
-        let engine = Engine { tx, tasks };
+        let idle = watch_inbox(account.clone(), password.clone(), store.clone(), tx.clone());
+        let ahead = Reader { account, password, store: store.clone(), emit, worker: tx.clone() }.run(asks);
+        let tasks = vec![rt.spawn(worker.run(rx)).abort_handle(), rt.spawn(idle).abort_handle(), rt.spawn(ahead).abort_handle()];
+        let engine = Engine { tx, reader, store, tasks };
         engine.send(Cmd::Start);
         engine
     }
 
     pub fn send(&self, cmd: Cmd) {
-        let _ = self.tx.send(Job::Cmd(cmd));
+        let _ = match cmd {
+            Cmd::Read { path, uid, size } => self.reader.send(Ask::Read { path, uid, size }).is_ok(),
+            Cmd::Ahead { path, mails } => self.reader.send(Ask::Ahead { path, mails }).is_ok(),
+            c => self.tx.send(Job::Cmd(c)).is_ok(),
+        };
     }
+
+    /// The list of a folder as it was last time, without asking the server.
+    pub fn list(&self, path: &str) -> Option<(Arc<Vec<Envelope>>, bool)> {
+        let s = self.store.as_ref()?.list(path)?;
+        Some((Arc::new(newest_first(&s.mails)), s.more))
+    }
+
+    pub fn body(&self, path: &str, uid: u32) -> Option<Arc<Vec<u8>>> {
+        self.store.as_ref()?.body(path, uid).map(Arc::new)
+    }
+}
+
+fn newest_first(mails: &BTreeMap<u32, Envelope>) -> Vec<Envelope> {
+    let mut mails: Vec<_> = mails.values().cloned().collect();
+    mails.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
+    mails
 }
 
 impl Drop for Engine {
@@ -209,12 +255,12 @@ impl Drop for Engine {
     }
 }
 
-/// Holds the second connection. Ends only when the password is refused.
-async fn watch_inbox(account: Account, password: String, tx: mpsc::UnboundedSender<Job>) {
+/// Holds the connection that waits for news. Ends only when the password is refused.
+async fn watch_inbox(account: Account, password: String, store: Option<Arc<Store>>, tx: mpsc::UnboundedSender<Job>) {
     let (mut wait, mut first) = (5, true);
     loop {
         let connected = Instant::now();
-        let e = match watch_once(&account, &password, &tx, first).await {
+        let e = match watch_once(&account, &password, store.as_ref().and_then(|s| s.note("caps")), &tx, first).await {
             Ok(never) => match never {},
             Err(e) => e,
         };
@@ -234,10 +280,11 @@ async fn watch_inbox(account: Account, password: String, tx: mpsc::UnboundedSend
 async fn watch_once(
     account: &Account,
     password: &str,
+    known: Option<Caps>,
     tx: &mpsc::UnboundedSender<Job>,
     first: bool,
 ) -> Result<std::convert::Infallible> {
-    let (mut session, caps) = connect(account, password).await?;
+    let (mut session, caps) = connect(account, password, known).await?;
     within(SHORT, session.select("INBOX")).await?;
     let send = |c| tx.send(Job::Cmd(c)).map_err(|_| anyhow!("closed"));
     if !first {
@@ -271,6 +318,17 @@ struct Open {
     validity: Option<u32>,
     mails: BTreeMap<u32, Envelope>,
     more: bool,
+    /// A digest of every message as it is on disk, to write only what changed. None when
+    /// nothing on disk can be used.
+    saved: Option<HashMap<u32, u64>>,
+    saved_more: bool,
+}
+
+fn digest(e: &Envelope) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    e.hash(&mut h);
+    h.finish()
 }
 
 struct Worker {
@@ -278,6 +336,8 @@ struct Worker {
     password: String,
     emit: Emit,
     tx: mpsc::UnboundedSender<Job>,
+    reader: mpsc::UnboundedSender<Ask>,
+    store: Option<Arc<Store>>,
     session: Option<Conn>,
     caps: Caps,
     used: Instant,
@@ -318,21 +378,26 @@ impl Worker {
                     _ = period.tick() => queue.push_back(Job::Cmd(Cmd::Periodic)),
                     _ = tick.tick() => {
                         queue.push_back(Job::Cmd(Cmd::Counts));
-                        if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
-                            queue.push_back(Job::Cmd(Cmd::Refresh(p)));
-                        }
+                        queue.push_back(Job::Again);
                     }
                 }
             }
             while let Ok(j) = rx.try_recv() {
                 queue.push_back(j);
             }
-            let Some(job) = queue.pop_front() else { continue };
+            // What the user just did comes before looking for news.
+            let at = queue.iter().position(|j| !matches!(j, Job::Again | Job::Cmd(Cmd::Refresh(_) | Cmd::Counts | Cmd::Periodic | Cmd::Fill(_)))).filter(|_| self.session.is_some());
+            let Some(job) = queue.remove(at.unwrap_or(0)) else { continue };
             // Going through the list quickly asks for many messages, only the last one matters.
             let overtaken = match &job {
-                Job::Cmd(Cmd::Read(..)) => queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Read(..)))),
                 Job::Cmd(Cmd::Refresh(p)) => {
-                    queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Refresh(q)) if p == q))
+                    queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Refresh(q)) if p == q || (p != "INBOX" && q != "INBOX")))
+                }
+                // Older messages come in while there is nothing else to do.
+                Job::Cmd(Cmd::Fill(p)) if queue.iter().any(|j| matches!(j, Job::Cmd(Cmd::Fill(q)) if p == q)) => true,
+                Job::Cmd(Cmd::Fill(_)) if queue.iter().any(|j| !matches!(j, Job::Cmd(Cmd::Fill(_)))) => {
+                    queue.push_back(job);
+                    continue;
                 }
                 _ => false,
             };
@@ -346,6 +411,11 @@ impl Worker {
         let cmd = match job {
             Job::Sent { ticket, raw, mail } => return self.file_sent(ticket, raw, *mail).await,
             Job::AfterSending { id, tries } => return self.after_sending(id, tries).await,
+            Job::Counted(counts) => return self.counted(counts),
+            Job::Again => match self.current.clone().filter(|p| p != "INBOX") {
+                Some(p) => Cmd::Refresh(p),
+                None => return,
+            },
             Job::Cmd(Cmd::Send { ticket, mail }) => return self.dispatch(ticket, mail),
             Job::Cmd(Cmd::SaveDraft { ticket, mail }) => {
                 let result = self.save_draft(&mail).await;
@@ -362,7 +432,7 @@ impl Worker {
         }
         let result = self.retry(&cmd).await;
         let Err(e) = result else { return };
-        let background = matches!(cmd, Cmd::Start | Cmd::Counts | Cmd::Periodic);
+        let background = matches!(cmd, Cmd::Start | Cmd::Counts | Cmd::Periodic | Cmd::Fill(_));
         if !background && self.refused.is_none() {
             self.emit(Event::Failed(format!("{e:#}")));
         }
@@ -407,8 +477,13 @@ impl Worker {
         if self.session.is_none() {
             self.selected = None;
             self.emit(Event::State(State::Connecting));
-            match connect(&self.account, &self.password).await {
+            match connect(&self.account, &self.password, self.store.as_ref().and_then(|s| s.note("caps"))).await {
                 Ok((s, caps)) => {
+                    if let Some(store) = &self.store
+                        && store.note("caps") != Some(caps)
+                    {
+                        store.set_note("caps", &caps);
+                    }
                     (self.session, self.caps) = (Some(s), caps);
                     self.emit(Event::State(State::Online));
                 }
@@ -441,13 +516,26 @@ impl Worker {
     async fn command(&mut self, cmd: &Cmd) -> Result<()> {
         match cmd {
             Cmd::Start => {
-                self.list_folders().await?;
-                self.counts().await
+                // The inbox first when there is something to show around it already.
+                if self.folders.is_empty() {
+                    self.list_folders().await?;
+                    self.refresh("INBOX").await?;
+                } else {
+                    self.refresh("INBOX").await?;
+                    self.list_folders().await?;
+                }
+                self.count();
+                let paths = self.folders.iter().filter(|f| f.selectable && f.path != "INBOX").map(|f| f.path.clone());
+                let _ = self.reader.send(Ask::Lists(paths.take(200).collect()));
+                Ok(())
             }
-            Cmd::Counts => self.counts().await,
+            Cmd::Counts => {
+                self.count();
+                Ok(())
+            }
+            Cmd::Fill(path) => self.fill(path).await,
             Cmd::Refresh(path) => self.refresh(path).await,
             Cmd::Older(path) => self.older(path).await,
-            Cmd::Read(path, uid) => self.read(path, *uid).await,
             Cmd::SetFlag { path, uids, flag, on } => self.set_flag(path, uids, *flag, *on).await,
             Cmd::Move { path, uids, to } => self.move_to(path, uids, to).await,
             Cmd::Delete { path, uids } => match self.special(Kind::Trash).await? {
@@ -475,7 +563,7 @@ impl Worker {
             }
             Cmd::RunFilters { path, uids, filters } => self.run_filters(path, uids.as_deref(), filters).await,
             Cmd::Periodic => self.periodic().await,
-            Cmd::Send { .. } | Cmd::SaveDraft { .. } => unreachable!("handled by job"),
+            Cmd::Send { .. } | Cmd::SaveDraft { .. } | Cmd::Read { .. } | Cmd::Ahead { .. } => unreachable!("handled elsewhere"),
         }
     }
 
@@ -526,10 +614,20 @@ impl Worker {
             f.unread = old.get(&f.path).copied().unwrap_or(0);
         }
         self.emit(Event::Folders(self.folders.clone()));
+        self.keep_folders();
         Ok(())
     }
 
-    async fn counts(&mut self) -> Result<()> {
+    fn keep_folders(&self) {
+        if let Some(s) = &self.store
+            && s.folders() != self.folders
+        {
+            s.set_note("folders", &self.folders);
+        }
+    }
+
+    /// Asks the reader for the unread messages of all folders.
+    fn count(&self) {
         // Unread mail in Trash, Junk or All Mail is not news.
         let paths: Vec<_> = self
             .folders
@@ -537,19 +635,21 @@ impl Worker {
             .filter(|f| f.selectable && matches!(f.kind, Kind::Inbox | Kind::Plain | Kind::Archive))
             .map(|f| f.path.clone())
             .collect();
-        for path in paths {
-            if self.selected.as_ref() == Some(&path) {
-                self.count_selected(&path).await?;
-                continue;
-            }
-            let s = self.session().await?;
-            match within(NORMAL, s.status(&path, "(UNSEEN)")).await {
-                Ok(m) => self.set_unread(&path, m.unseen.unwrap_or(0)),
-                Err(e) if harmless(&e) => {}
-                Err(e) => return Err(e),
+        let _ = self.reader.send(Ask::Counts(paths));
+    }
+
+    fn counted(&mut self, counts: Vec<(String, u32)>) {
+        let mut changed = false;
+        for (path, unread) in counts {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.path == path && f.unread != unread) {
+                f.unread = unread;
+                changed = true;
             }
         }
-        Ok(())
+        if changed {
+            self.emit(Event::Folders(self.folders.clone()));
+            self.keep_folders();
+        }
     }
 
     async fn count_selected(&mut self, path: &str) -> Result<()> {
@@ -565,45 +665,51 @@ impl Worker {
         {
             f.unread = unread;
             self.emit(Event::Unread { path: path.into(), unread });
+            self.keep_folders();
         }
     }
 
-    fn publish(&self, path: &str) {
-        let Some(o) = self.open.get(path) else { return };
-        let mut mails: Vec<_> = o.mails.values().cloned().collect();
-        mails.sort_by_key(|m| std::cmp::Reverse((m.date, m.uid)));
-        self.emit(Event::List { path: path.into(), mails: Arc::new(mails), more: o.more });
+    /// Shows a list, keeps it on disk, and has its newest messages loaded ahead.
+    fn publish(&mut self, path: &str) {
+        let Some(o) = self.open.get_mut(path) else { return };
+        let mails = newest_first(&o.mails);
+        let ahead: Vec<_> = mails.iter().take(60).map(|m| (m.uid, m.size)).collect();
+        (self.emit)(Event::List { path: path.into(), mails: Arc::new(mails), more: o.more });
+        let Some(store) = &self.store else { return };
+        let now: HashMap<u32, u64> = o.mails.values().map(|e| (e.uid, digest(e))).collect();
+        let whole = o.saved.is_none();
+        let old = o.saved.take().unwrap_or_default();
+        let changed: Vec<&Envelope> = o.mails.values().filter(|e| old.get(&e.uid) != now.get(&e.uid)).collect();
+        let gone: Vec<u32> = old.keys().filter(|u| !now.contains_key(u)).copied().collect();
+        if whole || !changed.is_empty() || !gone.is_empty() || o.more != o.saved_more {
+            store.save_list(path, o.validity.unwrap_or(0), o.more, &changed, &gone, whole);
+        }
+        (o.saved, o.saved_more) = (Some(now), o.more);
+        if !ahead.is_empty() {
+            let _ = self.reader.send(Ask::Ahead { path: path.into(), mails: ahead });
+        }
+    }
+
+    /// Takes over what is on disk of a folder, the first time it is needed.
+    fn recall(&mut self, path: &str) {
+        if !self.open.contains_key(path)
+            && let Some(s) = self.store.as_ref().and_then(|s| s.list(path))
+        {
+            let saved = s.mails.values().map(|e| (e.uid, digest(e))).collect();
+            let o = Open { validity: Some(s.validity), mails: s.mails, more: s.more, saved: Some(saved), saved_more: s.more };
+            self.open.insert(path.into(), o);
+        }
     }
 
     async fn fetch(&mut self, set: String, by_uid: bool) -> Result<Vec<Envelope>> {
-        const WHAT: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
-        let s = self.session().await?;
-        let found = within(LONG, async {
-            if by_uid {
-                s.uid_fetch(&set, WHAT).await?.try_collect::<Vec<_>>().await
-            } else {
-                s.fetch(&set, WHAT).await?.try_collect::<Vec<_>>().await
-            }
-        })
-        .await?;
-        Ok(found
-            .iter()
-            .filter(|f| !f.flags().any(|f| f == ImapFlag::Deleted))
-            .filter_map(|f| {
-                let mut e = mime::envelope(f.header()?, f.uid?);
-                if let Some(d) = f.internal_date() {
-                    e.date = d.timestamp();
-                }
-                apply_flags(&mut e, f.flags());
-                Some(e)
-            })
-            .collect())
+        envelopes(self.session().await?, &set, by_uid).await
     }
 
     async fn refresh(&mut self, path: &str) -> Result<()> {
         if path != "INBOX" || self.current.is_none() {
             self.current = Some(path.into());
         }
+        self.recall(path);
         let mut arrived: BTreeMap<u32, Envelope> = BTreeMap::new();
         for _ in 0..3 {
             let mut mailbox = self.reselect(path).await?;
@@ -613,9 +719,12 @@ impl Worker {
             }
             // An incomplete update is thrown away, the next one starts from nothing.
             let mut open = self.open.remove(path).unwrap_or_default();
-            let known = open.validity.is_some() && open.validity == mailbox.uid_validity;
-            let new = self.update(&mut open, known, mailbox.exists).await?;
+            let known = open.validity.is_some() && open.validity == mailbox.uid_validity.or(Some(0));
+            if !known {
+                open.saved = None;
+            }
             open.validity = mailbox.uid_validity.or(Some(0));
+            let new = self.update(path, &mut open, known, mailbox.exists).await?;
             arrived.extend(new.into_iter().map(|e| (e.uid, e)));
             let newest = open.mails.keys().next_back().copied().unwrap_or(0);
             self.open.insert(path.into(), open);
@@ -629,6 +738,9 @@ impl Worker {
         let arrived: Vec<_> = arrived.into_values().filter(|e| here.contains_key(&e.uid)).collect();
         if path == "INBOX" && !arrived.is_empty() {
             self.emit(Event::Arrived(arrived));
+        }
+        if self.wants_more(path) {
+            let _ = self.tx.send(Job::Cmd(Cmd::Fill(path.into())));
         }
         self.count_selected(path).await
     }
@@ -790,10 +902,8 @@ impl Worker {
             self.emit(Event::Sorted { moved: done.moved, kept: done.kept.len(), asked });
         }
         if touched {
-            self.counts().await?;
-            if let Some(p) = self.current.clone().filter(|p| p != "INBOX") {
-                let _ = self.tx.send(Job::Cmd(Cmd::Refresh(p)));
-            }
+            self.count();
+            let _ = self.tx.send(Job::Again);
         }
         Ok(())
     }
@@ -952,14 +1062,22 @@ impl Worker {
         Ok(())
     }
 
-    async fn update(&mut self, open: &mut Open, known: bool, exists: u32) -> Result<Vec<Envelope>> {
+    async fn update(&mut self, path: &str, open: &mut Open, known: bool, exists: u32) -> Result<Vec<Envelope>> {
         let newest = open.mails.keys().next_back().copied();
         if !known || newest.is_none() {
             open.mails.clear();
             if exists > 0 {
-                let first = exists.saturating_sub(PAGE - 1).max(1);
-                for e in self.fetch(format!("{first}:*"), false).await? {
+                // The newest that fit on the screen first, the rest of the page right after.
+                let middle = exists.saturating_sub(24).max(1);
+                for e in self.fetch(format!("{middle}:*"), false).await? {
                     open.mails.insert(e.uid, e);
+                }
+                if middle > 1 {
+                    self.emit(Event::List { path: path.into(), mails: Arc::new(newest_first(&open.mails)), more: true });
+                    let first = exists.saturating_sub(PAGE - 1).max(1);
+                    for e in self.fetch(format!("{first}:{}", middle - 1), false).await? {
+                        open.mails.insert(e.uid, e);
+                    }
                 }
             }
             open.more = exists > PAGE;
@@ -988,6 +1106,11 @@ impl Worker {
         });
         let mut missing: Vec<_> = flags.keys().filter(|u| !open.mails.contains_key(u)).copied().collect();
         missing.sort_unstable();
+        if missing.len() > 1000 {
+            // Away for long: like the first time, older messages come in later.
+            open.saved = None;
+            return Box::pin(self.update(path, open, false, exists)).await;
+        }
         let mut arrived = Vec::new();
         for part in missing.chunks(200) {
             let set = part.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -1003,7 +1126,28 @@ impl Worker {
         Ok(arrived)
     }
 
+    fn wants_more(&self, path: &str) -> bool {
+        self.open.get(path).is_some_and(|o| o.more && o.mails.len() < FILL)
+    }
+
+    /// Loads older messages of a folder in the background, until there is plenty to scroll.
+    async fn fill(&mut self, path: &str) -> Result<()> {
+        if self.wants_more(path) {
+            let before = self.open[path].mails.len();
+            self.page(path, 250).await?;
+            if self.wants_more(path) && self.open[path].mails.len() > before {
+                let _ = self.tx.send(Job::Cmd(Cmd::Fill(path.into())));
+            }
+        }
+        Ok(())
+    }
+
     async fn older(&mut self, path: &str) -> Result<()> {
+        self.recall(path);
+        self.page(path, 250).await
+    }
+
+    async fn page(&mut self, path: &str, count: usize) -> Result<()> {
         let Some(oldest) = self.open.get(path).and_then(|o| o.mails.keys().next().copied()) else {
             return self.refresh(path).await;
         };
@@ -1014,7 +1158,7 @@ impl Worker {
         }
         uids.retain(|u| *u < oldest);
         uids.sort_unstable();
-        let page = uids.split_off(uids.len().saturating_sub(PAGE as usize));
+        let page = uids.split_off(uids.len().saturating_sub(count));
         let set = page.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let mails = if page.is_empty() { Vec::new() } else { self.fetch(set, true).await? };
         if let Some(o) = self.open.get_mut(path) {
@@ -1022,18 +1166,6 @@ impl Worker {
             o.more = !uids.is_empty();
         }
         self.publish(path);
-        Ok(())
-    }
-
-    async fn read(&mut self, path: &str, uid: u32) -> Result<()> {
-        let s = self.select(path).await?;
-        let found = within(LONG, async {
-            s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await
-        })
-        .await?;
-        let raw = found.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
-        let raw = raw.context("This message is no longer on the server")?.to_vec();
-        self.emit(Event::Body { path: path.into(), uid, raw: Arc::new(raw) });
         Ok(())
     }
 
@@ -1195,11 +1327,43 @@ fn smtp_password(account: &Account, password: &str) -> String {
     if account.is_gmail() { password.replace(char::is_whitespace, "") } else { password.into() }
 }
 
-/// Signs in to both servers, to check settings before they are saved.
-pub async fn test(account: &Account, password: &str) -> Result<()> {
-    let (mut s, _) = connect(account, password).await?;
-    let _ = timeout(SHORT, s.logout()).await;
-    smtp::test(account, &smtp_password(account, password)).await
+/// Signs in to both servers at once and returns the account as it works.
+///
+/// `guessed` are servers nobody confirmed: some providers want the name without the domain. A
+/// problem with sending does not stop the account, it can be read without it.
+pub async fn settle(account: &Account, password: &str, guessed: bool) -> Result<(Account, Option<String>)> {
+    let receive = async {
+        let mut a = account.clone();
+        let mut result = connect(&a, password, None).await;
+        if guessed
+            && result.as_ref().is_err_and(|e| e.is::<Refused>())
+            && let Some((name, _)) = account.user.split_once('@')
+        {
+            a.user = name.into();
+            if let Ok(r) = connect(&a, password, None).await {
+                result = Ok(r);
+            } else {
+                a.user = account.user.clone();
+            }
+        }
+        let (session, _) = result?;
+        tokio::spawn(async move {
+            let mut s = session;
+            let _ = timeout(SHORT, s.logout()).await;
+        });
+        anyhow::Ok(a)
+    };
+    let secret = smtp_password(account, password);
+    let send = smtp::settle(account, &secret);
+    let (receive, send) = tokio::join!(receive, send);
+    let mut account = receive?;
+    Ok(match send {
+        Ok(server) => {
+            account.smtp = server;
+            (account, None)
+        }
+        Err(e) => (account, Some(format!("{e:#}"))),
+    })
 }
 
 /// What the filters did.
@@ -1248,6 +1412,34 @@ fn mark_facts<'a>(m: &mut Facts, flags: impl Iterator<Item = ImapFlag<'a>>) {
 
 fn join(uids: &[u32]) -> String {
     uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// What a line of the message list shows.
+pub const LINE: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])";
+
+/// The lines of the message list.
+pub async fn envelopes(s: &mut Conn, set: &str, by_uid: bool) -> Result<Vec<Envelope>> {
+    let found = within(LONG, async {
+        if by_uid {
+            s.uid_fetch(set, LINE).await?.try_collect::<Vec<_>>().await
+        } else {
+            s.fetch(set, LINE).await?.try_collect::<Vec<_>>().await
+        }
+    })
+    .await?;
+    Ok(found
+        .iter()
+        .filter(|f| !f.flags().any(|f| f == ImapFlag::Deleted))
+        .filter_map(|f| {
+            let mut e = mime::envelope(f.header()?, f.uid?);
+            e.size = f.size.unwrap_or(0);
+            if let Some(d) = f.internal_date() {
+                e.date = d.timestamp();
+            }
+            apply_flags(&mut e, f.flags());
+            Some(e)
+        })
+        .collect())
 }
 
 fn apply_flags<'a>(e: &mut Envelope, flags: impl Iterator<Item = ImapFlag<'a>>) {

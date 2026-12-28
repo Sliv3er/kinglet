@@ -4,7 +4,10 @@
 
 | File | Job |
 | --- | --- |
-| `src/imap.rs` | The mail engine: connections, folders, lists, moving, filtering |
+| `src/imap.rs` | The mail engine: folders, lists, moving, filtering |
+| `src/reader.rs` | The second connection: messages, unread counts, loading ahead |
+| `src/store.rs` | What is kept on disk, one SQLite file per account |
+| `src/net.rs` | Reaching a server: addresses, encryption |
 | `src/filters.rs` | What a filter is, which messages it fits, and what cannot be saved |
 | `src/smtp.rs` | Builds and sends messages |
 | `src/mime.rs` | Reads messages and attachments |
@@ -20,11 +23,19 @@
 
 ## The engine
 
-Each account has two connections, like Thunderbird:
+What was seen before is on disk (`store::Store`) and shown before anything is asked. The window reads
+it directly with `Engine::list` and `Engine::body`, then the server corrects it.
 
-- The **worker** takes commands (`model::Cmd`) from a queue, one after the other, and answers with
-  events (`model::Event`). When a connection turns out to be dead it connects again and repeats the
-  command once. Reads and refreshes that a later one replaces are skipped.
+Each account has three connections:
+
+- The **worker** takes commands (`model::Cmd`) from a queue and answers with events
+  (`model::Event`). What the user does passes work nobody waits for. When a connection turns out to
+  be dead it connects again and repeats the command once.
+- The **reader** loads messages, so reading never waits for the worker. A message above 300 KB shows
+  its text first and comes in pieces, and clicking another one interrupts it. When nobody waits it
+  counts unread mail and loads ahead: the newest messages, then the first page of every folder. It
+  sends several questions at once, because on a real line the way there and back costs more than
+  the answer.
 - The **watcher** waits in IDLE on the inbox and tells the worker to refresh when something changes.
   It reconnects by itself, waiting longer after each failure, up to five minutes. A server without
   IDLE is asked every minute.
@@ -61,10 +72,18 @@ plain `EXPUNGE` only runs when no other program has marked messages for deletion
 
 ## Finding the servers
 
-`autoconfig::lookup` asks Mozilla's database about the domain first. If that has nothing, it asks
-three sources at once and takes the first of this list that answers: the `config-v1.1.xml` the domain
-publishes, the database again for the provider behind the domain's MX record, and the usual server
-names, tried with a connection.
+`autoconfig::lookup` starts everything at once and takes the most trusted answer:
+
+1. 1&1 and IONOS by the domain's mail (MX) record. Mozilla's database only knows their oldest name.
+2. Mozilla's database, for the domain.
+3. The `config-v1.1.xml` the domain publishes itself.
+4. Mozilla's database, for the provider in the mail record.
+5. The usual names at the domain and at whoever receives its mail. Only servers that greet over a
+   connection with a valid certificate count. A server outside the user's domain is shown and has to
+   be confirmed, because a forged mail record could lead there.
+
+When the account is added, both servers are tried at the same time. If sending fails on one of the
+ports 465 and 587 the other is tried, and if it still fails the account works for reading.
 
 ## The HTML view
 
@@ -99,10 +118,16 @@ cargo test live -- --ignored --test-threads=1
 | `live_conversation` | Drafts, sending, live arrival at a second account |
 | `live_filters` | Filtering at every moment, each action, a missing folder, after a restart and on request |
 | `live_wrong_password_and_lost_server` | Refused sign-in, reconnecting |
+| `live_speed` | Prints how long the user waits, with 120 ms to the server, 40 folders and 1600 messages |
+| `live_ionos` | Connects to every 1&1 and IONOS server, without signing in. Needs the internet |
+| `live_domains` | Prints what is found for the domains in `KINGLET_DOMAINS`. Needs the internet |
 | `live_internet` | Finding known, hosted and unknown providers. Needs the internet |
 | `live_window` | The whole program without a screen, driven with mouse and keyboard events |
 
 Set `KINGLET_SHOTS` to a folder and `live_window` saves a picture of every step.
+
+`server.py --slow` adds a large mailbox and the distance of a real provider on the ports 2143 and
+2144. A server on the same computer hides every slow habit, so measure with this one.
 
 To try the program by hand, start the server in one terminal and Kinglet in another:
 

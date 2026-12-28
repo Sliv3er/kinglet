@@ -137,6 +137,26 @@ def seed():
             "", "<p>Please return <b>two books</b> by Monday.</p><script>alert(1)</script>", when=ago(hours=1)), ago(hours=1))
 
 
+def seed_big():
+    """A mailbox as people have it: 40 folders and 1500 more messages, a few of them large."""
+    now, sara = datetime.now(timezone.utc), "Sara Mansour <sara@example.test>"
+    filler = "<p style='margin:0 0 12px'>" + "Lorem ipsum dolor sit amet. " * 40 + "</p>"
+    m = connect("sara@example.test")
+    for i in range(1500):
+        when = now - timedelta(days=200, minutes=i)
+        html = f"<html><body><h1>News {i}</h1>{filler * 25}</body></html>" if i % 3 == 0 else None
+        files = [("scan.pdf", "application/pdf", os.urandom(1_500_000))] if i % 500 == 1 else ()
+        m.append("INBOX", "(\\Seen)", imaplib.Time2Internaldate(when),
+                 message(f"Sender {i % 60} <s{i % 60}@example.test>", sara, f"Older message {i}", "Text.\n", html, files, when=when))
+    for f in range(40):
+        m.create(f"Client{f:02}")
+        for i in range(15):
+            when = now - timedelta(days=f, hours=i)
+            m.append(f"Client{f:02}", "", imaplib.Time2Internaldate(when),
+                     message(f"Client {f} <c{f}@example.test>", sara, f"Order {f}-{i}", "Hello.\n", when=when))
+    m.logout()
+
+
 def main():
     if "--until-stdin-closes" in sys.argv:
         # Tests hold our input open: when they end, even by a crash, everything stops.
@@ -154,8 +174,13 @@ def main():
                 break
             except OSError:
                 time.sleep(0.25)
+        if "--slow" in sys.argv:
+            seed_big()
         seed()
         smtp.start()
+        if "--slow" in sys.argv:
+            procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "slow.py")], stdin=subprocess.DEVNULL))
+            time.sleep(1)
         print("ready", flush=True)
         while all(p.poll() is None for p in procs) and not stop.is_set():
             time.sleep(0.5)

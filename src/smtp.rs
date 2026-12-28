@@ -1,13 +1,16 @@
 //! Builds outgoing messages and hands them to the SMTP server.
 
 use crate::config::random_hex;
-use crate::model::{Account, Outgoing, Security};
+use crate::model::{Account, Outgoing, Security, Server};
+use crate::net;
 use anyhow::{Context, Result, anyhow, bail};
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, Mailboxes, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use std::time::Duration;
+use tokio::time::timeout;
 
 type Transport = AsyncSmtpTransport<Tokio1Executor>;
 
@@ -107,36 +110,66 @@ fn mime_type(name: &str) -> &'static str {
     }
 }
 
-fn transport(account: &Account, password: &str) -> Result<Transport> {
-    let s = &account.smtp;
-    s.check()?;
-    let b = match s.security {
-        Security::Tls => Transport::relay(&s.host)?,
-        Security::StartTls => Transport::starttls_relay(&s.host)?,
-        Security::None => Transport::builder_dangerous(&s.host),
+/// Finds the address that answers first, lettre would try them one after the other.
+async fn transport(server: &Server, sign_in: Option<Credentials>) -> Result<Transport> {
+    server.check()?;
+    let address = net::dial(&server.host, server.port).await?.peer_addr()?.ip().to_string();
+    let tls = || TlsParameters::new(server.host.clone()).map_err(|e| anyhow!("{}: {e}", server.host));
+    let tls = match server.security {
+        Security::Tls => Tls::Wrapper(tls()?),
+        Security::StartTls => Tls::Required(tls()?),
+        Security::None => Tls::None,
     };
-    Ok(b.port(s.port)
-        .credentials(Credentials::new(account.user.clone(), password.into()))
-        .timeout(Some(Duration::from_secs(60)))
-        .build())
+    let mut b = Transport::builder_dangerous(address).tls(tls).port(server.port).timeout(Some(Duration::from_secs(60)));
+    if let Some(c) = sign_in {
+        b = b.credentials(c);
+    }
+    Ok(b.build())
+}
+
+fn credentials(account: &Account, password: &str) -> Option<Credentials> {
+    Some(Credentials::new(account.user.clone(), password.into()))
+}
+
+/// Connects and says hello, without a name or password.
+#[cfg(test)]
+pub async fn hello(server: &Server) -> Result<bool> {
+    transport(server, None).await?.test_connection().await.map_err(|e| explain(server, e))
 }
 
 pub async fn send(account: &Account, password: &str, message: Message) -> Result<()> {
-    transport(account, password)?.send(message).await.map_err(|e| explain(account, e))?;
+    let t = transport(&account.smtp, credentials(account, password)).await?;
+    t.send(message).await.map_err(|e| explain(&account.smtp, e))?;
     Ok(())
 }
 
-/// Signs in without sending anything.
-pub async fn test(account: &Account, password: &str) -> Result<()> {
-    let ok = transport(account, password)?.test_connection().await.map_err(|e| explain(account, e))?;
-    if !ok {
-        bail!("{} did not answer as an SMTP server", account.smtp.host);
+/// Signs in without sending anything. Some networks block one of the two ports for sending, then
+/// the other one is taken.
+pub async fn settle(account: &Account, password: &str) -> Result<Server> {
+    let test = async |server: &Server| -> Result<()> {
+        let t = transport(server, credentials(account, password)).await?;
+        match timeout(Duration::from_secs(20), t.test_connection()).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => bail!("{} did not answer as an SMTP server", server.host),
+            Ok(Err(e)) => Err(explain(server, e)),
+            Err(_) => bail!("{} stopped answering", server.host),
+        }
+    };
+    let first = &account.smtp;
+    let Err(e) = test(first).await else { return Ok(first.clone()) };
+    let other = match (first.port, first.security) {
+        (465, Security::Tls) => Server::new(&first.host, 587, Security::StartTls),
+        (587, Security::StartTls) => Server::new(&first.host, 465, Security::Tls),
+        _ => return Err(e),
+    };
+    if format!("{e:#}").contains("refused the password") {
+        return Err(e);
     }
-    Ok(())
+    test(&other).await.map(|()| other).map_err(|_| e)
 }
 
-fn explain(account: &Account, e: lettre::transport::smtp::Error) -> anyhow::Error {
-    let host = &account.smtp.host;
+fn explain(server: &Server, e: lettre::transport::smtp::Error) -> anyhow::Error {
+    let host = &server.host;
     let mut detail = e.to_string();
     let mut source = std::error::Error::source(&e);
     while let Some(s) = source {
@@ -155,7 +188,6 @@ fn explain(account: &Account, e: lettre::transport::smtp::Error) -> anyhow::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Server;
     use std::sync::Arc;
 
     fn account() -> Account {

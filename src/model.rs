@@ -52,7 +52,7 @@ impl Account {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Kind {
     Inbox,
     Drafts,
@@ -65,7 +65,7 @@ pub enum Kind {
     Plain,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     /// The name as the server spells it (modified UTF-7), used in every command.
     pub path: String,
@@ -76,7 +76,7 @@ pub struct Folder {
     pub unread: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Address {
     pub name: String,
     pub email: String,
@@ -103,7 +103,7 @@ impl Address {
 }
 
 /// One line of the message list.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Envelope {
     pub uid: u32,
     pub from: Address,
@@ -115,6 +115,8 @@ pub struct Envelope {
     pub flagged: bool,
     pub answered: bool,
     pub attachment: bool,
+    /// In bytes, with everything attached.
+    pub size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,7 +169,11 @@ pub enum Cmd {
     /// Load or update a folder.
     Refresh(String),
     Older(String),
-    Read(String, u32),
+    Read { path: String, uid: u32, size: u32 },
+    /// Messages the user will likely open next, with their sizes.
+    Ahead { path: String, mails: Vec<(u32, u32)> },
+    /// Loads older messages when there is nothing else to do.
+    Fill(String),
     SetFlag { path: String, uids: Vec<u32>, flag: Flag, on: bool },
     Move { path: String, uids: Vec<u32>, to: String },
     /// Move to the Trash, or remove for good when already there.
@@ -188,7 +194,10 @@ pub enum Event {
     Folders(Vec<Folder>),
     Unread { path: String, unread: u32 },
     List { path: String, mails: Arc<Vec<Envelope>>, more: bool },
-    Body { path: String, uid: u32, raw: Arc<Vec<u8>> },
+    /// `partial` is the beginning of a large message, the whole one follows.
+    Body { path: String, uid: u32, raw: Arc<Vec<u8>>, partial: bool },
+    /// A message could not be loaded.
+    Unreadable { path: String, uid: u32, error: String },
     /// New unread mail in the inbox.
     Arrived(Vec<Envelope>),
     /// The filters handled mail: how many messages went to which folder, and how many were

@@ -62,7 +62,9 @@ fn saved_files_never_replace_others() {
 #[test]
 #[ignore]
 fn demo_on() {
-    let accounts = [crate::live::account("sara", 1143), crate::live::account("nour", 1144)];
+    // Behind `server.py --slow` the servers are as far away as real ones.
+    let far = if std::env::var_os("KINGLET_FAR").is_some() { 1000 } else { 0 };
+    let accounts = [crate::live::account("sara", 1143 + far), crate::live::account("nour", 1144 + far)];
     config::save(&accounts).unwrap();
     for a in &accounts {
         config::set_password(&a.id, "demopass").unwrap();
@@ -216,7 +218,6 @@ mod whole {
         desk.rest(400);
         assert_eq!(ui.get_list_title(), "All inboxes");
         assert_eq!(subject(0), "Two books are due on Monday");
-        assert!(app.mails.row_data(app.mails.row_count() - 1).unwrap().older);
         desk.draw(0, "all-inboxes", 1240, 760);
 
         // A click opens the message and marks it as read. The list starts under the tool bar.
@@ -270,9 +271,7 @@ mod whole {
         desk.draw(0, "several", 1240, 760);
 
         // Older messages of every account come in without a gap.
-        let before = app.mails.row_count();
-        app.older();
-        desk.until("older messages", || app.mails.row_count() > before && !app.st.borrow().more);
+        desk.until("older messages", || app.mails.row_count() > 130 && !app.st.borrow().more);
         assert!(app.st.borrow().items.windows(2).all(|w| w[0].mail.date >= w[1].mail.date));
 
         // Answer the message of Nour. The answer arrives in the same list by itself.
@@ -498,6 +497,15 @@ mod whole {
         w.invoke_proceed();
         desk.until("refusal", || !w.get_error().is_empty());
         desk.draw(n, "account-refused", 540, 440);
+        // Sending does not work here, which must not stop anyone from reading.
+        w.set_password("demopass".into());
+        w.set_smtp_port("1".into());
+        w.invoke_proceed();
+        desk.until("account added", || app.account_window().is_none());
+        let id = app.st.borrow().accounts.last().unwrap().id.clone();
+        assert_eq!((app.st.borrow().accounts.len(), config::password(&id).unwrap().as_str()), (3, "demopass"));
+        assert!(ui.get_status().contains("can receive, but not send yet"), "{}", ui.get_status());
+        config::forget_password(&id);
         // The small windows go with the main one, or the program would stay without a window.
         app.show_filters();
         ui.window().dispatch_event(WindowEvent::CloseRequested);
